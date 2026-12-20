@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>江西指令 - 運行管理シミュレーター (Ver.1.12)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div id="app">
+  <!-- HEADER -->
+  <header class="header">
+    <div class="header-row-top">
+      <div class="brand-group">
+        <div class="brand">江西指令</div>
+        <span class="hud-mode-tag" id="hud-mode-diff" data-diff="normal" title="現在のモード・難易度">手軽に・普通の一日</span>
+        <span class="replay-pill" id="hud-replay-tag">再生中</span>
+      </div>
+      <div class="sky-window" id="hud-sky-window" data-scene="day_sunny" role="img" title="昼・晴れ" aria-label="時間帯・天気表示"></div>
+      <div class="hdr-right">
+        <div class="hdr-btns">
+          <button type="button" class="hdr-btn hdr-audio-btn" id="btn-hdr-audio" onclick="toggleAudioPopover(event)" aria-label="音量設定" aria-expanded="false" aria-controls="audio-popover" title="音量設定">🔊</button>
+          <button type="button" class="hdr-btn" onclick="openTimetableModal()" aria-label="主要駅ポケット時刻表">時刻表</button>
+          <button type="button" class="hdr-btn" onclick="openHelp()" aria-label="ヘルプ">？</button>
+          <button type="button" class="hdr-btn hdr-quit-btn" id="btn-hdr-quit" onclick="openQuitModal()" aria-label="ゲームをやめる・やり直す" title="ゲームをやめる・やり直す">✕</button>
+        </div>
+        <div class="clock-time" id="hud-time">12:00</div>
+      </div>
+    </div>
+    <div class="header-row-sub">
+      <div class="delay-box">
+        <span class="delay-main-wrap"><span class="delay-lbl">積算遅延</span><span class="delay-num" id="hud-delay">0分</span></span><span class="freight-delay-wrap" id="hud-freight-wrap" hidden><span class="delay-sep">／</span><span class="delay-lbl">貨物</span><span class="delay-num" id="hud-freight-delay">+0分</span></span>
+      </div>
+      <div class="sys-count-box" id="hud-sys-counts" title="ウヤ・支障事象の発生回数">
+        <span class="sys-item cancel-box" title="運休した列車"><span class="sys-lbl">ウヤ</span><span class="sys-val" id="hud-cancelled">0本</span></span>
+        <span class="sys-item"><span class="sys-lbl">車両支障など</span><span class="sys-val" id="hud-sys-vehicle">0</span></span>
+        <span class="sys-item"><span class="sys-lbl">路線支障など</span><span class="sys-val" id="hud-sys-line">0</span></span>
+        <span class="sys-item"><span class="sys-lbl">他エリアからの遅れ波及</span><span class="sys-val" id="hud-sys-external">0</span></span>
+      </div>
+    </div>
+  </header>
+
+  <!-- WORKSPACE -->
+  <main class="workspace">
+    <!-- UPPER: TRACK BOARD -->
+    <section class="board-area" id="board-area">
+      <svg id="track-svg" viewBox="0 0 812 800" preserveAspectRatio="xMidYMid meet">
+        <g id="layer-bg"></g>
+        <g id="layer-tracks"></g>
+        <g id="layer-active-tracks"></g>
+        <g id="layer-platforms"></g>
+        <g id="layer-hazards"></g>
+        <g id="layer-stations"></g>
+        <g id="layer-trains"></g>
+        <g id="layer-bubbles"></g>
+      </svg>
+      <div class="replay-zoom-bar" id="replay-zoom-bar" aria-label="リプレイ拡大操作">
+        <span class="replay-zoom-hint" id="replay-zoom-hint">拡大したい場所をクリック</span>
+        <button type="button" class="replay-zoom-btn" id="replay-zoom-btn" onclick="toggleReplayZoomTool()" title="盤面の任意の箇所を拡大" aria-label="盤面の任意の箇所を拡大">
+          <svg class="replay-zoom-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2" />
+            <line x1="15.5" y1="15.5" x2="21" y2="21" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+          </svg>
+          <span class="replay-zoom-lbl" id="replay-zoom-lbl">拡大</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- LOWER: RADIO LOG & SPEED LEVER CONSOLE -->
+    <section class="console-area">
+      <div class="console-inner">
+        <div class="console-row" id="console-live">
+          <!-- 3-LINE RADIO LOG -->
+          <div id="radio-box" class="radio-box">
+            <div class="radio-line"><span class="radio-time">12:00</span><span>勤務開始</span></div>
+          </div>
+
+          <!-- HORIZONTAL SPEED LEVER (左: nX+速度レバー / 右: スライダー+目盛り) -->
+          <div class="speed-console" aria-label="運転速度レバー">
+            <div class="speed-badge-col" id="speed-window" data-state="normal" aria-live="polite" title="1x 標準">
+              <div class="speed-big-row">
+                <span class="speed-dot"></span>
+                <span class="speed-big-val" id="speed-window-text">1x</span>
+              </div>
+              <span class="speed-lbl">速度レバー</span>
+            </div>
+            <div class="speed-slider-col">
+              <div class="speed-lever-wrap">
+                <input type="range" id="speed-lever" class="speed-lever" min="0" max="5" step="1" value="1" oninput="setSpeedNotch(Number(this.value))" aria-label="運転速度（一時停止から8倍速）" />
+              </div>
+              <div class="speed-ticks">
+                <button type="button" class="speed-tick" data-notch="0" onclick="setSpeedNotch(0)">停</button>
+                <button type="button" class="speed-tick active" data-notch="1" onclick="setSpeedNotch(1)">1x</button>
+                <button type="button" class="speed-tick" data-notch="2" onclick="setSpeedNotch(2)">2x</button>
+                <button type="button" class="speed-tick" data-notch="3" onclick="setSpeedNotch(3)">4x</button>
+                <button type="button" class="speed-tick" data-notch="4" onclick="setSpeedNotch(4)">6x</button>
+                <button type="button" class="speed-tick" data-notch="5" onclick="setSpeedNotch(5)">8x</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- REPLAY CONSOLE (VISIBLE ONLY AFTER FINISHING RUN WHEN REPLAY OPENED) -->
+        <div class="replay-console" id="replay-console">
+          <div class="replay-top-row">
+            <div class="replay-btns">
+              <button type="button" class="replay-btn replay-play-btn" id="replay-play-btn" onclick="toggleReplayPlay()">再生</button>
+              <button type="button" class="replay-btn" onclick="jumpReplayEvent(-1)" title="前の出来事へ" aria-label="前の出来事へ">⏮</button>
+              <button type="button" class="replay-btn" onclick="jumpReplayEvent(1)" title="次の出来事へ" aria-label="次の出来事へ">⏭</button>
+            </div>
+            <div class="replay-scrubber-wrap">
+              <input type="range" id="replay-scrubber" class="replay-scrubber" min="0" max="100" step="0.05" value="0" oninput="scrubReplay(Number(this.value))" aria-label="リプレイ再生位置" />
+              <div class="replay-markers" id="replay-markers"></div>
+            </div>
+            <div class="replay-speed-group" role="group" aria-label="リプレイ再生速度">
+              <button type="button" class="replay-spd-btn" data-rspd="1" onclick="setReplaySpeed(1)">1x</button>
+              <button type="button" class="replay-spd-btn active" data-rspd="4" onclick="setReplaySpeed(4)">4x</button>
+              <button type="button" class="replay-spd-btn" data-rspd="8" onclick="setReplaySpeed(8)">8x</button>
+              <button type="button" class="replay-spd-btn" data-rspd="16" onclick="setReplaySpeed(16)">16x</button>
+            </div>
+            <div class="replay-meta-actions">
+              <span class="replay-time-label" id="replay-time-label">12:00 / 12:00</span>
+              <button type="button" class="replay-exit-btn" onclick="exitReplayMode()">結果へ戻る</button>
+            </div>
+          </div>
+          <div class="replay-bottom-grid">
+            <div class="replay-radio-col">
+              <div id="replay-radio-box" class="radio-box replay-radio-box"></div>
+              <div class="replay-stats-bar" id="replay-stats-bar">記録イベント: 0件</div>
+            </div>
+            <div class="replay-events-pane" id="replay-events-pane">
+              <div class="replay-filter-bar" id="replay-filter-bar" role="tablist" aria-label="出来事属性フィルタ"></div>
+              <div class="replay-event-list" id="replay-event-list" aria-label="リプレイ出来事タイムライン"></div>
+              <div class="replay-filter-empty" id="replay-filter-empty">該当する出来事はありません</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- AUDIO SETTINGS POPOVER (プレイを止めない小型パネル・外側タップで閉じる) -->
+<div class="audio-popover" id="audio-popover" role="dialog" aria-label="音量設定">
+  <div class="audio-pop-head">
+    <span class="audio-pop-title">音量設定</span>
+    <button type="button" class="audio-pop-close" onclick="closeAudioPopover()" aria-label="閉じる">✕</button>
+  </div>
+  <div class="audio-pop-row">
+    <button type="button" class="audio-pop-mute" id="audio-bgm-mute" onclick="toggleBgmMute()" title="BGMミュート切替" aria-label="BGMミュート切替" aria-pressed="false">🔊</button>
+    <span class="audio-pop-lbl">BGM</span>
+    <input type="range" class="audio-pop-slider" id="audio-bgm-slider" min="0" max="100" step="1" value="50" oninput="setBgmVolumePercent(this.value, false)" onchange="setBgmVolumePercent(this.value, true)" aria-label="BGM音量">
+    <span class="audio-pop-val" id="audio-bgm-val">50%</span>
+  </div>
+  <div class="audio-pop-row">
+    <button type="button" class="audio-pop-mute" id="audio-se-mute" onclick="toggleSeMute()" title="効果音ミュート切替" aria-label="効果音ミュート切替" aria-pressed="false">🔊</button>
+    <span class="audio-pop-lbl">効果音</span>
+    <input type="range" class="audio-pop-slider" id="audio-se-slider" min="0" max="100" step="1" value="100" oninput="setSeVolumePercent(this.value, false, false)" onchange="setSeVolumePercent(this.value, true, true)" aria-label="効果音音量">
+    <span class="audio-pop-val" id="audio-se-val">100%</span>
+  </div>
+</div>
+
+<!-- DECISION INTERRUPT MODAL
+  ※UI仕様メモ（角Rをなくした意図的デザインであるため丸角へ戻さないこと）：
+  - 本モーダル（.tb-card）および枠内すべての要素は角Rなし（border-radius: 0）で統一する
+  - 右カラムに指令キャラアイコン枠（320×320px webp・差分対応）を配置する
+  - セリフ／コメント文は表示せず、駅名＋赤バッジ（案A仕様）＋列車チップ図解＋二択ボタンへ要素を絞る
+-->
+<div class="overlay decision-overlay" id="modal-decision" role="dialog" aria-modal="true" aria-labelledby="dec-title">
+  <div class="modal-card tb-card">
+    <div class="tb-body-grid">
+      <div class="tb-right-col">
+        <div class="tb-head-row">
+          <div class="tb-title-group">
+            <h3 class="tb-title" id="dec-title">駅名</h3>
+            <span class="tb-badge" id="dec-badge">運行判断</span>
+          </div>
+          <button type="button" class="tb-zoom-btn" id="dec-zoom-btn" onclick="toggleDecisionZoom()">全体を見る</button>
+        </div>
+        <div class="tb-info" id="dec-info"></div>
+      </div>
+      <div class="tb-avatar-frame is-fallback" id="dec-avatar-frame" data-portrait="default" aria-label="指令アイコン">
+        <img id="dec-avatar-img" class="tb-avatar-img" alt="指令" />
+        <div class="tb-avatar-fallback" id="dec-avatar-fallback" aria-hidden="true">指令</div>
+      </div>
+    </div>
+    <div class="tb-btns">
+      <button type="button" class="tb-btn tb-btn-keep" id="dec-btn-no" onclick="resolveDecision(false)">ダイヤ優先</button>
+      <button type="button" class="tb-btn tb-btn-cut" id="dec-btn-yes" onclick="resolveDecision(true)">実行する</button>
+    </div>
+  </div>
+</div>
+
+<!-- START MODAL -->
+<div class="overlay show" id="modal-start">
+  <div class="modal-card">
+    <div class="start-header-wrap">
+      <div class="start-top-bar">
+        <span class="start-ver" id="start-version">Ver.1.12</span>
+        <div class="start-chara-frame">
+          <img class="start-chara-img" id="start-chara-img" src="assets/chara_a.webp" alt="憂谷さん">
+        </div>
+      </div>
+      <div class="start-heading-group">
+        <h1 class="start-title">江西指令</h1>
+      </div>
+    </div>
+    <div class="diff-label">運行モード</div>
+    <div class="mode-grid" id="mode-grid">
+      <button type="button" class="mode-card active" data-mode="split" onclick="selectGameMode('split')">
+        <span class="diff-name">手軽に</span>
+        <span class="diff-desc">昼・夕・終電の3部構成（約5分）</span>
+      </button>
+      <button type="button" class="mode-card" data-mode="continuous" onclick="selectGameMode('continuous')">
+        <span class="diff-name">ガッツリ</span>
+        <span class="diff-desc">12:00〜終電を通し運行（約10分）</span>
+      </button>
+    </div>
+    <div class="diff-label">本日のダイヤ状況（遅延・トラブル発生率）</div>
+    <div class="diff-grid" id="diff-grid">
+      <button type="button" class="diff-card" data-diff="peaceful" title="あまりトラブルは起きません" onclick="selectDifficulty('peaceful')">
+        <span class="diff-name">平和な一日</span>
+      </button>
+      <button type="button" class="diff-card active" data-diff="normal" title="多少のダイヤ乱れが起こります" onclick="selectDifficulty('normal')">
+        <span class="diff-name">普通の一日</span>
+      </button>
+      <button type="button" class="diff-card" data-diff="busy" title="ダイヤ乱れが起こります" onclick="selectDifficulty('busy')">
+        <span class="diff-name">忙しい一日</span>
+      </button>
+      <button type="button" class="diff-card diff-cursed" data-diff="cursed" title="あらゆるトラブルが多発します" onclick="selectDifficulty('cursed')">
+        <span class="diff-name">魔の一日</span>
+      </button>
+    </div>
+    <div class="freight-seg start-freight-seg" role="group" aria-label="貨物列車の運行設定">
+      <button type="button" class="freight-seg-btn" data-freight-choice="on" aria-pressed="false" onclick="selectFreightEnabled(true)">貨物列車あり</button>
+      <button type="button" class="freight-seg-btn active" data-freight-choice="off" aria-pressed="true" onclick="selectFreightEnabled(false)">貨物列車なし</button>
+    </div>
+    <div class="start-settings-row">
+      <div class="start-vol-stack">
+        <div class="start-vol-row">
+          <button type="button" class="start-vol-mute-btn" id="start-bgm-mute-btn" onclick="toggleBgmMute()" title="BGMミュート切替" aria-label="BGMミュート切替" aria-pressed="false">🔊</button>
+          <span class="start-vol-label">BGM</span>
+          <input type="range" class="start-vol-slider" id="start-bgm-volume" min="0" max="100" step="1" value="50" oninput="setBgmVolumePercent(this.value, false)" onchange="setBgmVolumePercent(this.value, true)" aria-label="BGM音量">
+          <span class="start-vol-val" id="start-bgm-vol-val">50%</span>
+        </div>
+        <div class="start-vol-row">
+          <button type="button" class="start-vol-mute-btn" id="start-se-mute-btn" onclick="toggleSeMute()" title="効果音ミュート切替" aria-label="効果音ミュート切替" aria-pressed="false">🔊</button>
+          <span class="start-vol-label">効果音</span>
+          <input type="range" class="start-vol-slider" id="start-se-volume" min="0" max="100" step="1" value="100" oninput="setSeVolumePercent(this.value, false, false)" onchange="setSeVolumePercent(this.value, true, true)" aria-label="効果音音量">
+          <span class="start-vol-val" id="start-se-vol-val">100%</span>
+        </div>
+      </div>
+      <div class="theme-seg start-theme-seg" role="group" aria-label="表示モード">
+        <button type="button" class="theme-seg-btn active" data-theme-choice="dark" onclick="setTheme('dark')">ダーク</button>
+        <button type="button" class="theme-seg-btn" data-theme-choice="light" onclick="setTheme('light')">ライト</button>
+      </div>
+    </div>
+    <button type="button" class="btn-primary" id="btn-start-game" onclick="startGame()">業務開始！</button>
+    <div class="start-sub-btns">
+      <button type="button" class="btn-secondary" onclick="openHelp()">指令ガイド</button>
+      <button type="button" class="btn-secondary" onclick="openTimetableModal()">時刻表・路線図</button>
+      <button type="button" class="btn-secondary" onclick="openReportModal('report')">業務日報・称号図鑑</button>
+      <button type="button" class="btn-secondary" id="btn-import-replay" onclick="triggerReplayImport()" title="クリックまたは .gz ファイルをドロップしてリプレイを再生">リプレイ再生(.gz)</button>
+    </div>
+    <input type="file" id="replay-file-input" accept=".gz,.json.gz,.json,application/gzip,application/json" style="display:none" onchange="handleReplayFileInput(this)" />
+    <div class="start-footer">
+      <button type="button" class="start-about-link" id="btn-open-about" onclick="openAboutModal()">このゲームについて</button>
+      <div class="start-fiction-notice">本ゲームは実在の鉄道会社様とは一切関係ありません（駅名は全て架空）</div>
+    </div>
+  </div>
+</div>
+
+<!-- ABOUT THIS GAME MODAL -->
+<div class="overlay" id="modal-about">
+  <div class="modal-card about-card">
+    <h3 class="about-title">このゲームについて</h3>
+    <div class="about-box">
+      <div class="about-kv"><strong>ゲーム名：</strong>江西指令 - 運行管理シミュレーター</div>
+      <div class="about-kv"><strong>バージョン：</strong><span id="about-version">Ver.1.12</span> ／ <strong>最終更新日：</strong>2026-12-20</div>
+      <div class="about-kv"><strong>権利表記：</strong>Copyright(C)2026 しーさいど ／ <strong>ライセンス：</strong>MIT License</div>
+    </div>
+    <div class="about-box">
+      <div class="about-sec-head">■ データに関する注記</div>
+      <p class="about-accent-line">・本ゲームをプレイしても、データが外部へ送信されたりAI学習に利用されることはありません（称号・設定等はブラウザ内にのみ保存）。</p>
+      <ul class="about-note-list">
+        <li>・本プロジェクトのコーディングにはAI（Gemini）を使用しています。</li>
+        <li>・本ゲームの効果音・BGMは Web Audio API によりブラウザ上でリアルタイム合成しています。</li>
+      </ul>
+      <div class="about-fiction-emph">・本ゲームは実在の鉄道会社様とは一切関係ありません（駅名は全て架空）</div>
+    </div>
+    <div class="about-box about-chara-box">
+      <div class="about-chara-thumb">
+        <img src="assets/chara_a.webp" alt="憂谷（うや）さん" />
+      </div>
+      <div class="about-chara-text">
+        <div class="about-chara-title">キャラクター……作者のオリジナルキャラクター「憂谷（うや）さん」</div>
+        <div class="about-chara-sub">（以前ゲーム動画用に作画したキャラクターです）</div>
+      </div>
+    </div>
+    <button type="button" class="btn-primary" style="margin-top:12px;margin-bottom:0;" onclick="closeAboutModal()">閉じる</button>
+  </div>
+</div>
+
+<!-- PHASE CUT-IN -->
+<div class="overlay" id="modal-cutin">
+  <div class="cutin-box">
+    <div class="cutin-time" id="cutin-time">17:30</div>
+    <div class="cutin-label" id="cutin-label">夕方ラッシュへ移行</div>
+  </div>
+</div>
+
+<!-- HELP MODAL (指令ガイド専用) -->
+<div class="overlay" id="modal-help">
+  <div class="modal-card help-card">
+    <h3 class="help-modal-title">指令ガイド</h3>
+    <div id="help-body" class="help-body-scroll"></div>
+    <button class="btn-primary" style="margin-top:12px;margin-bottom:0;" onclick="closeHelp()">閉じる</button>
+  </div>
+</div>
+
+<!-- POCKET TIMETABLE MODAL
+  ※UI仕様メモ（他画面・ダークモードへ無理に統一しないこと）：
+  - 本モーダル内は本体テーマに関わらず常にライトモードUI・角Rなし（border-radius: 0）で表示する
+  - 発車時刻は囲み枠なし・偶数時白/奇数時薄青の交互行背景・列車番号は非表示
+  - 種別凡例は●を使わず「橙地白字：特急／赤地白字：快速／青字：各停／緑字：支線・直通」とする
+  - 行先無印は「舞原行(本線下り)・洛条行(本線上り)」、始発脚注に「無印は途中発」等は記載しない
+  - 欄外詳細（#tt-detail）に選択列車の種別・行先・始発区分（または直通表記）・停車駅を表示する
+-->
+<div class="overlay" id="modal-timetable">
+  <div class="modal-card tt-card">
+    <div class="tt-header">
+      <div>
+        <h3 class="tt-title">主要駅ポケット時刻表</h3>
+        <div class="tt-sub" id="tt-sub">所定ダイヤ（定時運行時・12時〜終電）</div>
+      </div>
+      <div class="tt-header-actions">
+        <button type="button" class="tt-map-btn" id="btn-tt-routemap" onclick="openRouteMapModal()">路線図</button>
+        <button type="button" class="tt-close-x" onclick="closeTimetableModal()" aria-label="閉じる">✕</button>
+      </div>
+    </div>
+    <div class="tt-station-tabs" id="tt-station-tabs" role="tablist" aria-label="駅選択"></div>
+    <div class="tt-dir-tabs" id="tt-dir-tabs" role="tablist" aria-label="方面選択"></div>
+    <div class="tt-filter-bar">
+      <label class="tt-extra-toggle" for="tt-include-extra">
+        <input type="checkbox" id="tt-include-extra" onchange="toggleTimetableIncludeExtra(this.checked)" />
+        <span>回送・貨物・当駅止まりも表示</span>
+      </label>
+    </div>
+    <div class="tt-legend">
+      <span class="tt-leg-item"><span class="tt-leg-express-pill">橙地白字</span>：特急</span>
+      <span class="tt-leg-item"><span class="tt-leg-rapid-pill">赤地白字</span>：快速</span>
+      <span class="tt-leg-item tt-leg-local">青字：各停</span>
+      <span class="tt-leg-item tt-leg-branch">緑字：支線・直通</span>
+      <span class="tt-leg-item tt-leg-extra-only tt-leg-nonpax"><span class="tt-chip-kind tt-chip-kind-deadhead">回</span><span class="tt-chip-kind tt-chip-kind-freight">貨</span>灰字：回送・貨物</span>
+      <span class="tt-leg-item tt-leg-detour-only"><span class="tt-chip-kind tt-chip-kind-detour">迂</span>橙字：迂回特急</span>
+      <span class="tt-leg-item tt-leg-extra-or-detour tt-leg-pass"><span class="tt-pass-sample">(00)通</span>：通過時刻</span>
+      <span class="tt-leg-item">無印：舞原行(本線下り)／洛条行(本線上り)</span>
+      <span class="tt-leg-item">当駅止：当駅止まり</span>
+      <span class="tt-leg-item"><span class="tt-origin-sample">始</span>当駅始発</span>
+    </div>
+    <div class="tt-table" id="tt-grid"></div>
+    <div class="tt-detail" id="tt-detail">列車をタップすると種別・行先・始発区分・停車駅を表示します</div>
+    <button class="btn-primary" style="margin-top:10px;margin-bottom:0;" onclick="closeTimetableModal()">閉じる</button>
+  </div>
+</div>
+
+<!-- PASSENGER ROUTE MAP MODAL (時刻表から開く旅客案内別窓) -->
+<div class="overlay" id="modal-routemap">
+  <div class="modal-card rm-card">
+    <div class="tt-header">
+      <div>
+        <h3 class="tt-title">江西エリア 路線図</h3>
+        <div class="tt-sub">本線（洛条〜舞原）・津家線（栗江〜津家）停車駅ご案内</div>
+      </div>
+      <button type="button" class="tt-close-x" onclick="closeRouteMapModal()" aria-label="閉じる">✕</button>
+    </div>
+    <div class="rm-legend">
+      <span class="rm-leg-item"><span class="rm-line-sw" style="background:#e11d48;"></span>快速</span>
+      <span class="rm-leg-item"><span class="rm-line-sw" style="background:#0284c7;"></span>各停</span>
+      <span class="rm-leg-item"><span class="rm-line-sw" style="background:#059669;"></span>津家線（各停・一部列車は本線直通）</span>
+      <span class="rm-leg-item"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="#ffffff" stroke="#0f172a" stroke-width="2"/></svg>停車駅</span>
+    </div>
+    <div class="rm-map-scroll">
+      <div class="rm-map-canvas" id="rm-map-canvas"></div>
+    </div>
+    <div class="rm-note">※この他にも特急列車の運行があります</div>
+    <button class="btn-primary" style="margin-top:10px;margin-bottom:0;" onclick="closeRouteMapModal()">閉じる</button>
+  </div>
+</div>
+
+<!-- RESULT MODAL -->
+<div class="overlay" id="modal-result">
+  <div class="modal-card res-modal-card">
+    <div class="res-top-grid">
+      <div class="res-trophy">
+        <div class="res-trophy-top">
+          <span class="res-trophy-kicker" id="res-t-kicker">手軽に・普通の一日</span>
+        </div>
+        <div class="res-trophy-name" id="res-t-name">🏆 称号</div>
+        <div class="res-trophy-desc" id="res-t-desc"></div>
+        <div class="res-trophy-new" id="res-t-new" hidden></div>
+        <div class="res-trophy-more" id="res-t-more" hidden></div>
+      </div>
+
+      <div class="res-finish-card" id="res-finish-box">
+        <div class="res-finish-lbl">終電終着（終了時刻）</div>
+        <div class="res-finish-time" id="res-finish-time">24:56</div>
+        <div class="res-finish-delay" id="res-finish-delay">+0分（定時到着）</div>
+        <div class="res-finish-sched" id="res-finish-sched">所定 24:56</div>
+      </div>
+    </div>
+
+    <div class="res-body-grid">
+      <div class="res-record-block">
+        <div class="res-sys-strip" id="res-sys-counts"></div>
+        <div class="res-event-chips" id="res-event-log"></div>
+        <div class="res-longest-wait" id="res-longest-wait"></div>
+      </div>
+
+      <div class="res-chat-feed" id="res-chat-feed" aria-label="現場からの報告とお客様の声"></div>
+    </div>
+
+    <div class="res-actions-grid">
+      <button type="button" class="btn-primary res-act-btn" onclick="startGame()">もう一度勤務する</button>
+      <button type="button" class="btn-secondary replay-launch-btn res-act-btn" id="btn-open-replay" onclick="openReplayMode()">🎬 リプレイ</button>
+      <button type="button" class="btn-secondary res-act-btn res-act-sub" onclick="returnToStart()">トップに戻る</button>
+      <button type="button" class="btn-secondary res-act-btn res-act-sub" id="btn-export-replay" onclick="exportReplayFile()" title="リプレイを出力（圧縮JSON）">リプレイ出力(.gz)</button>
+    </div>
+    <div class="res-share-row">
+      <button type="button" class="btn-secondary res-share-btn" id="btn-res-daily-report" onclick="openReportModal('report')">業務日報</button>
+      <button type="button" class="btn-secondary res-share-btn" id="btn-res-x-post" onclick="postResultToX()">Xポスト</button>
+      <button type="button" class="btn-secondary res-share-btn" id="btn-res-sns-copy" onclick="copyResultToClipboard()">SNSコピー</button>
+    </div>
+    <div class="res-cum-ref" id="res-cum-ref">（参考情報）積算遅延0分</div>
+  </div>
+</div>
+
+<!-- START INTERVAL OVERLAY (業務開始時 2.5秒演出) -->
+<div class="overlay start-interval-overlay" id="modal-start-interval" aria-hidden="true">
+  <div class="start-interval-box">
+    <div class="start-interval-sub" id="start-interval-sub">手軽に／普通の一日</div>
+    <div class="start-interval-main">業務開始！</div>
+  </div>
+</div>
+
+<!-- QUIT / RESTART CONFIRM MODAL -->
+<div class="overlay" id="modal-quit" role="dialog" aria-modal="true" aria-labelledby="quit-title">
+  <div class="modal-card" style="max-width: 380px;">
+    <h3 class="modal-title" id="quit-title">運行管理の中断</h3>
+    <p class="modal-sub" style="margin-bottom: 14px;">現在の運行を中断しますか？</p>
+    <div style="display: flex; flex-direction: column; gap: 8px;">
+      <button type="button" class="btn-primary" style="margin: 0;" onclick="restartFromQuitModal()">最初からやり直す</button>
+      <button type="button" class="btn-secondary" style="margin: 0;" onclick="quitToStartFromModal()">ゲームをやめる（トップに戻る）</button>
+      <button type="button" class="btn-secondary" style="margin: 4px 0 0; opacity: 0.85;" onclick="closeQuitModal()">キャンセル（続ける）</button>
+    </div>
+  </div>
+</div>
+
+<!-- DAILY REPORT & TROPHY MODAL (業務日報・称号図鑑：固定サイズ枠) -->
+<div class="overlay" id="modal-report">
+  <div class="modal-card report-card">
+    <div class="help-tabs">
+      <button type="button" class="help-tab active" id="rtab-report" onclick="switchReportTab('report')">業務日報</button>
+      <button type="button" class="help-tab" id="rtab-trophy" onclick="switchReportTab('trophy')">称号図鑑</button>
+    </div>
+    <div id="report-body" class="report-body-fixed"></div>
+    <button type="button" class="btn-primary" style="margin-top:12px;margin-bottom:0;" onclick="closeReportModal()">閉じる</button>
+  </div>
+</div>
+
+<!-- REPORT / TROPHY RESET CONFIRM MODAL -->
+<div class="overlay" id="modal-report-reset-confirm" role="dialog" aria-modal="true" aria-labelledby="reset-confirm-title">
+  <div class="modal-card" style="max-width: 380px;">
+    <h3 class="modal-title" id="reset-confirm-title">データのリセット確認</h3>
+    <p class="modal-sub" id="reset-confirm-msg" style="margin-bottom: 14px;"></p>
+    <div style="display: flex; flex-direction: column; gap: 8px;">
+      <button type="button" class="btn-danger" id="btn-reset-confirm-ok" style="margin: 0;" onclick="confirmReportReset()">リセットする</button>
+      <button type="button" class="btn-secondary" style="margin: 0;" onclick="closeReportResetConfirm()">キャンセル</button>
+    </div>
+  </div>
+</div>
+
+<script defer src="js/network.js"></script>
+<script defer src="js/data.js"></script>
+<script defer src="js/bgm/game-bgm-engine.js"></script>
+<script defer src="js/bgm/bgm_96bpm.js"></script>
+<script defer src="js/bgm/bgm_130bpm.js"></script>
+<script defer src="js/bgm/bgm_116bpm_a.js"></script>
+<script defer src="js/bgm/bgm_134bpm.js"></script>
+<script defer src="js/sound.js"></script>
+<script defer src="js/ui.js"></script>
+<script defer src="js/sim.js"></script>
+<script defer src="js/renderer.js"></script>
+<script defer src="js/app.js"></script>
+</body>
+</html>
