@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 'Ver.1.12';
+const APP_VERSION = 'Ver.1.13';
 const THEME_STORAGE_KEY = 'kosei_theme_v1';
 const BGM_VOLUME_STORAGE_KEY = 'kosei_bgm_vol_v1';
 const AUDIO_SETTINGS_STORAGE_KEY = 'kosei_audio_v1';
