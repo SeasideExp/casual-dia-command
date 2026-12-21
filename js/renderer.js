@@ -360,9 +360,38 @@ let targetViewBox = [...BOARD_CONFIG.defaultViewBox];
 let viewBoxAnimId = null;
 let lastCameraAnimDurationMs = 0;
 
+function getEffectiveCameraMotionMode() {
+  if (typeof getCameraMotionMode === 'function') {
+    const m = getCameraMotionMode();
+    if (m === 'normal' || m === 'reduced' || m === 'off') return m;
+  }
+  return 'normal';
+}
+
+function getDecisionZoomSize(motionMode = getEffectiveCameraMotionMode(), opts = {}) {
+  const highSpeed = !!(typeof game !== 'undefined' && game && game.running && game.speed >= 8 && !opts.isManualToggle);
+  if (motionMode === 'off') {
+    return null;
+  }
+  if (motionMode === 'reduced') {
+    // 控えめ: 通常時は約1.4倍、8倍速時はさらに弱めて約1.25倍で短時間に軽く寄る
+    const scale = highSpeed ? 1.25 : 1.4;
+    return [
+      Math.max(180, Math.min(BOARD_CONFIG.width, BOARD_CONFIG.width / scale)),
+      Math.max(176, Math.min(BOARD_CONFIG.height, BOARD_CONFIG.height / scale)),
+    ];
+  }
+  return [...BOARD_CONFIG.zoomSize];
+}
+
 function syncOverviewFadeDuration(camMs) {
+  const motionMode = getEffectiveCameraMotionMode();
   let fadeMs = 0;
-  if (camMs > 0 && camMs <= 150) {
+  if (motionMode === 'off') {
+    fadeMs = 0;
+  } else if (motionMode === 'reduced') {
+    fadeMs = camMs > 0 ? Math.min(120, Math.round(camMs * 0.5)) : 80;
+  } else if (camMs > 0 && camMs <= 150) {
     fadeMs = Math.min(120, Math.round(camMs));
   } else if (camMs <= 260) {
     fadeMs = Math.min(180, Math.round(camMs));
@@ -376,12 +405,19 @@ function syncOverviewFadeDuration(camMs) {
   if (modal && modal.style) modal.style.setProperty('--overview-fade-ms', val);
 }
 
-function getCameraAnimDurationMs(dist, zoomDelta) {
+function getCameraAnimDurationMs(dist, zoomDelta, motionMode = getEffectiveCameraMotionMode()) {
+  if (motionMode === 'off') return 0;
   if (dist < 4 && zoomDelta < 0.01) return 0;
   const boardDiag = Math.max(1, Math.hypot(BOARD_CONFIG.width, BOARD_CONFIG.height));
   const distNorm = Math.min(1, dist / (boardDiag * 0.65));
   const zoomNorm = Math.min(1, zoomDelta / Math.log(2.4));
   const travel = Math.max(distNorm, zoomNorm);
+
+  if (motionMode === 'reduced') {
+    if (travel < 0.10) return 0;
+    // 控えめ: 180〜300ms
+    return Math.round(180 + Math.min(1, (travel - 0.10) / 0.90) * 120);
+  }
 
   if (travel < 0.10) {
     // 極近距離・倍率差が小さい移動: 即時反映
@@ -586,14 +622,33 @@ function panSvgViewBoxByClientDelta(dxClient, dyClient) {
   ]);
 }
 
-function zoomToStation(stId) {
+function zoomToStation(stId, opts = {}) {
   const sg = BOARD_GEOM.stations[stId];
-  if (!sg) return;
-  const [vw, vh] = BOARD_CONFIG.zoomSize;
+  if (!sg) return false;
+  const motionMode = getEffectiveCameraMotionMode();
+  const zoomSize = getDecisionZoomSize(motionMode, opts);
+  if (!zoomSize) {
+    syncOverviewFadeDuration(0);
+    return false;
+  }
+  const [vw, vh] = zoomSize;
   const vx = Math.max(0, Math.min(BOARD_CONFIG.width - vw, sg.x - vw * 0.5));
   // 別窓の位置は下端固定のまま、最下部盤面も別窓より上に表示されるよう上寄り（~30%）へ配置
   const vy = sg.yCenter - vh * 0.30;
-  animateSvgViewBox(clampSvgViewBox([vx, vy, vw, vh]));
+  const nextVb = clampSvgViewBox([vx, vy, vw, vh]);
+  // 既にほぼ同じ目標にいる場合は動かさない
+  const curVb = (viewBoxAnimId !== null && Array.isArray(targetViewBox)) ? targetViewBox : currentViewBox;
+  if (Array.isArray(curVb) && curVb.length >= 4) {
+    const curW = Math.max(1, curVb[2]), curH = Math.max(1, curVb[3]);
+    const dist = Math.hypot((nextVb[0] + vw * 0.5) - (curVb[0] + curW * 0.5), (nextVb[1] + vh * 0.5) - (curVb[1] + curH * 0.5));
+    const zoomDelta = Math.max(Math.abs(Math.log(vw / curW)), Math.abs(Math.log(vh / curH)));
+    if (dist < 12 && zoomDelta < 0.03) {
+      syncOverviewFadeDuration(0);
+      return true;
+    }
+  }
+  animateSvgViewBox(nextVb);
+  return true;
 }
 
 function resetZoom() {

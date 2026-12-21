@@ -10,6 +10,8 @@ let selectedGameMode = 'split';
 let decisionZoomOverview = false;
 let preDecisionViewBox = null;
 let decisionCameraTouched = false;
+let decisionCameraRestoreTimer = null;
+let selectedCameraMotion = 'normal';
 let liveBoardHooksAttached = false;
 let liveActivePointers = new Map();
 let liveDragPan = null;
@@ -279,6 +281,143 @@ function updateHeaderModeBadge(modeId = null, diffId = null, freightEnabled = nu
 
 const GAME_MODE_STORAGE_KEY = _UI_SK.mode || 'mode_v1';
 const DIFFICULTY_STORAGE_KEY = _UI_SK.difficulty || 'diff_v1';
+const CAMERA_MOTION_STORAGE_KEY = _UI_SK.cameraMotion || 'kosei_camera_motion_v1';
+
+function isValidCameraMotionMode(val) {
+  return val === 'normal' || val === 'reduced' || val === 'off';
+}
+
+function getCameraMotionMode() {
+  return isValidCameraMotionMode(selectedCameraMotion) ? selectedCameraMotion : 'normal';
+}
+
+function loadSavedCameraMotion() {
+  try {
+    const saved = localStorage.getItem(CAMERA_MOTION_STORAGE_KEY);
+    if (isValidCameraMotionMode(saved)) return saved;
+  } catch (e) {}
+  try {
+    if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      return 'reduced';
+    }
+  } catch (e) {}
+  return 'normal';
+}
+
+function syncCameraMotionUi() {
+  const mode = getCameraMotionMode();
+  document.querySelectorAll('.camera-motion-btn').forEach(btn => {
+    const active = btn.dataset.cameraMotion === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+function selectCameraMotion(mode, persist = true, silent = false) {
+  if (!isValidCameraMotionMode(mode)) return;
+  selectedCameraMotion = mode;
+  if (persist) {
+    try { localStorage.setItem(CAMERA_MOTION_STORAGE_KEY, mode); } catch (e) {}
+  }
+  syncCameraMotionUi();
+  if (typeof syncDecisionCardPosition === 'function' && pendingDecision) {
+    syncDecisionCardPosition(pendingDecision);
+  }
+  if (typeof syncOverviewFadeDuration === 'function') {
+    syncOverviewFadeDuration(mode === 'off' ? 0 : (mode === 'reduced' ? 200 : 300));
+  }
+  if (!silent) playSe('ui', 'click');
+}
+
+function hideCameraRestoreCountdown() {
+  const wrap = document.getElementById('live-zoom-countdown');
+  const fill = document.getElementById('live-zoom-countdown-fill');
+  if (wrap) wrap.classList.remove('show');
+  if (fill) {
+    fill.style.transition = 'none';
+    fill.style.width = '100%';
+  }
+}
+
+function showCameraRestoreCountdown(delayMs) {
+  const wrap = document.getElementById('live-zoom-countdown');
+  const fill = document.getElementById('live-zoom-countdown-fill');
+  if (!wrap || !fill || delayMs <= 0) {
+    hideCameraRestoreCountdown();
+    return;
+  }
+  fill.style.transition = 'none';
+  fill.style.width = '100%';
+  wrap.classList.add('show');
+  void fill.offsetWidth;
+  fill.style.transition = `width ${Math.round(delayMs)}ms linear`;
+  fill.style.width = '0%';
+}
+
+function clearPendingCameraRestore() {
+  if (decisionCameraRestoreTimer !== null) {
+    clearTimeout(decisionCameraRestoreTimer);
+    decisionCameraRestoreTimer = null;
+  }
+  hideCameraRestoreCountdown();
+}
+
+function getDecisionRestoreDelayMs() {
+  const mode = getCameraMotionMode();
+  if (mode === 'off') return 0;
+  const speed = (typeof game !== 'undefined' && game && Number.isFinite(game.speed)) ? game.speed : 1;
+  if (mode === 'reduced') {
+    return speed >= 8 ? 1400 : 1200;
+  }
+  return speed >= 8 ? 1400 : 800;
+}
+
+function syncDecisionCardPosition(cfg = pendingDecision) {
+  const modal = document.getElementById('modal-decision');
+  if (!modal) return;
+  let placeOneRowUp = false;
+  let bottomPx = null;
+  if (getCameraMotionMode() === 'off' && cfg && cfg.focusSt !== undefined &&
+      typeof BOARD_GEOM !== 'undefined' && BOARD_GEOM.stations &&
+      typeof BOARD_CONFIG !== 'undefined') {
+    const sg = BOARD_GEOM.stations[cfg.focusSt];
+    const vb = (typeof currentViewBox !== 'undefined' && Array.isArray(currentViewBox) && currentViewBox.length >= 4)
+      ? currentViewBox
+      : BOARD_CONFIG.defaultViewBox;
+    const divs = Array.isArray(BOARD_CONFIG.panelDividers) ? BOARD_CONFIG.panelDividers : [];
+    const lastDivY = divs.length ? divs[divs.length - 1] : BOARD_CONFIG.height * 0.76;
+    const isBottomRow = !!(sg && Number.isFinite(sg.yCenter) && sg.yCenter >= lastDivY);
+    if (isBottomRow && vb[3] > 0) {
+      const relY = (sg.yCenter - vb[1]) / vb[3];
+      if (relY >= 0.72) {
+        placeOneRowUp = true;
+        // 1列上（最下段の一つ上の列：馬洲列あたり）へ配置する位置を盤面描画矩形から算出
+        const svg = document.getElementById('track-svg');
+        const rows = Array.isArray(BOARD_CONFIG.rows) ? BOARD_CONFIG.rows : [];
+        const upperRowY = rows.length >= 2 ? rows[rows.length - 2].yCenter : (lastDivY - 148);
+        if (svg && typeof svg.getBoundingClientRect === 'function') {
+          const rect = svg.getBoundingClientRect();
+          const modalRect = modal.getBoundingClientRect();
+          if (rect.height > 0 && modalRect.height > 0) {
+            const targetRelY = (upperRowY - vb[1]) / vb[3];
+            const targetScreenY = rect.top + Math.max(0, Math.min(1, targetRelY)) * rect.height;
+            const cardEl = modal.querySelector('.tb-card');
+            const cardHalfH = cardEl && cardEl.offsetHeight > 0 ? cardEl.offsetHeight * 0.5 : 88;
+            const desiredBottom = Math.round(modalRect.bottom - (targetScreenY + cardHalfH));
+            const maxBottom = Math.max(120, Math.round(modalRect.height - (cardHalfH * 2) - 16));
+            bottomPx = Math.max(120, Math.min(maxBottom, desiredBottom));
+          }
+        }
+      }
+    }
+  }
+  modal.classList.toggle('is-card-top', placeOneRowUp);
+  if (placeOneRowUp && bottomPx !== null) {
+    modal.style.setProperty('--dec-card-bottom', `${bottomPx}px`);
+  } else {
+    modal.style.removeProperty('--dec-card-bottom');
+  }
+}
 
 function loadSavedGameMode() {
   try {
@@ -423,6 +562,10 @@ function returnToStart() {
   closeAllModals();
   document.getElementById('modal-start')?.classList.add('show');
   syncFreightToggleUi();
+  syncCameraMotionUi();
+  if (typeof syncDecisionCardPosition === 'function' && pendingDecision) {
+    syncDecisionCardPosition(pendingDecision);
+  }
   updateHeaderModeBadge(selectedGameMode, selectedDifficulty);
   renderHeaderDelayAndCounts(0, null, 0, null);
   renderSkyWindow('day', selectedDifficulty);
@@ -760,6 +903,7 @@ function showDecisionModal(cfg) {
   }
 
   game.paused = true;
+  clearPendingCameraRestore();
   pendingDecision = cfg;
   if (preDecisionViewBox === null) {
     const baseVb = (typeof targetViewBox !== 'undefined' && Array.isArray(targetViewBox))
@@ -771,6 +915,8 @@ function showDecisionModal(cfg) {
   decisionZoomOverview = false;
   if (cfg.focusSt !== undefined) {
     zoomToStation(cfg.focusSt);
+  } else if (typeof syncOverviewFadeDuration === 'function') {
+    syncOverviewFadeDuration(0);
   }
   syncDecisionZoomUi();
   syncLiveZoomUi();
@@ -786,6 +932,7 @@ function showDecisionModal(cfg) {
   const decModal = document.getElementById('modal-decision');
   decModal.classList.remove('is-overview');
   decModal.classList.add('show');
+  syncDecisionCardPosition(cfg);
   if (typeof renderBoard === 'function') renderBoard();
   playSe('decision', 'open');
 }
@@ -834,6 +981,11 @@ function syncLiveZoomUi() {
 }
 
 function resetLiveZoom(animate = true) {
+  clearPendingCameraRestore();
+  if (!pendingDecision) {
+    preDecisionViewBox = null;
+    decisionCameraTouched = false;
+  }
   liveDragPan = null;
   livePinchState = null;
   liveActivePointers.clear();
@@ -847,8 +999,13 @@ function resetLiveZoom(animate = true) {
 }
 
 function markLiveCameraManualChange() {
+  clearPendingCameraRestore();
   if (pendingDecision) {
     decisionCameraTouched = true;
+    syncDecisionCardPosition(pendingDecision);
+  } else {
+    preDecisionViewBox = null;
+    decisionCameraTouched = false;
   }
 }
 
@@ -1098,7 +1255,7 @@ function toggleDecisionZoom() {
     if (typeof renderBoard === 'function') renderBoard();
     playSe('ui', 'soft');
   } else {
-    zoomToStation(pendingDecision.focusSt);
+    zoomToStation(pendingDecision.focusSt, { isManualToggle: true });
     syncDecisionZoomUi();
     syncBgmDuckState();
     if (typeof renderBoard === 'function') renderBoard();
@@ -1471,6 +1628,7 @@ function openFreightReleaseTrainDecision(train, stId) {
 
 function dismissDecisionModal(opts = {}) {
   const preserveCamera = !!(opts && opts.preserveCamera);
+  if (!preserveCamera) clearPendingCameraRestore();
   const wasCameraTouched = decisionCameraTouched;
   const restoreVb = (!preserveCamera && !wasCameraTouched) ? preDecisionViewBox : null;
   pendingDecision = null;
@@ -1480,14 +1638,17 @@ function dismissDecisionModal(opts = {}) {
     decisionCameraTouched = false;
   }
   const modal = document.getElementById('modal-decision');
-  if (modal) modal.classList.remove('show', 'is-overview');
+  if (modal) {
+    modal.classList.remove('show', 'is-overview', 'is-card-top');
+    modal.style.removeProperty('--dec-card-bottom');
+  }
   const zoomBtn = document.getElementById('dec-zoom-btn');
   if (zoomBtn) {
     zoomBtn.textContent = '全体を見る';
     zoomBtn.classList.remove('active');
   }
   syncBgmDuckState();
-  if (!preserveCamera && !wasCameraTouched) {
+  if (!preserveCamera && !wasCameraTouched && getCameraMotionMode() !== 'off') {
     if (restoreVb && typeof animateSvgViewBox === 'function') {
       animateSvgViewBox(restoreVb);
     } else if (typeof resetZoom === 'function') {
@@ -1878,13 +2039,39 @@ function resolveDecision(yes) {
       game._lastStepViewSimMin = null;
     }
     if (!pendingDecision) {
-      preDecisionViewBox = null;
-      decisionCameraTouched = false;
-      if (!savedCameraTouched) {
-        if (savedRestoreVb && typeof animateSvgViewBox === 'function') {
-          animateSvgViewBox(savedRestoreVb);
-        } else if (typeof resetZoom === 'function') {
-          resetZoom();
+      const motionMode = getCameraMotionMode();
+      const doRestoreNow = () => {
+        if (pendingDecision) return;
+        const targetRestore = !decisionCameraTouched ? preDecisionViewBox : null;
+        preDecisionViewBox = null;
+        decisionCameraTouched = false;
+        if (!savedCameraTouched && motionMode !== 'off') {
+          if (targetRestore && typeof animateSvgViewBox === 'function') {
+            animateSvgViewBox(targetRestore);
+          } else if (typeof resetZoom === 'function') {
+            resetZoom();
+          }
+        }
+        syncLiveZoomUi();
+        if (typeof renderBoard === 'function') renderBoard();
+      };
+
+      clearPendingCameraRestore();
+      if (savedCameraTouched || motionMode === 'off') {
+        preDecisionViewBox = null;
+        decisionCameraTouched = false;
+      } else {
+        const delayMs = getDecisionRestoreDelayMs();
+        if (delayMs > 0 && game && game.running) {
+          // 連続判断の往復を防ぐため、落ち着いたタイミングで復帰する（進行は止めない）
+          showCameraRestoreCountdown(delayMs);
+          decisionCameraRestoreTimer = setTimeout(() => {
+            decisionCameraRestoreTimer = null;
+            hideCameraRestoreCountdown();
+            doRestoreNow();
+          }, delayMs);
+        } else {
+          doRestoreNow();
         }
       }
       syncLiveZoomUi();

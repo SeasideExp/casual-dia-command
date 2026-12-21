@@ -238,6 +238,9 @@ window.addEventListener('DOMContentLoaded', () => {
   if (typeof selectDifficulty === 'function' && typeof loadSavedDifficulty === 'function') {
     selectDifficulty(loadSavedDifficulty(), false, true);
   }
+  if (typeof selectCameraMotion === 'function' && typeof loadSavedCameraMotion === 'function') {
+    selectCameraMotion(loadSavedCameraMotion(), false, true);
+  }
   setSpeedNotch(1, true);
   const verEl = document.getElementById('start-version');
   if (verEl && typeof APP_VERSION !== 'undefined') verEl.textContent = APP_VERSION;

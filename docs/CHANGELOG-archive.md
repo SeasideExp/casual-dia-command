@@ -1,8 +1,43 @@
 # CHANGELOG アーカイブ
 
-**江西指令 — 運行管理シミュレーター** の変更履歴のうち、Ver.1.17 以前の分。
+**江西指令 — 運行管理シミュレーター** の変更履歴のうち、Ver.1.21 以前の分。
 通常の作業では読まなくてよい。過去の経緯を調べる時だけ開くこと。
 新しいアーカイブ分は、この見出しの直下（先頭）に追記する。
+
+## Ver.1.21 (2026-12-21)
+- **将来の改造・別バージョン編向けの追加準備工事（見た目・挙動・バランス変更なし）**:
+  - 駅・配線・車庫の属性化：`FACILITIES` 定義（複数車庫・夜間滞泊・貨物拠点の入口）、`getFacilitiesByKind` / `getFacilityForStation` / `getStationCapabilities` を追加し、UI側の駅IDハードコード（打切り・接続・接続切断の統計フラグ）を `statHooks` 属性参照へ移行（`scenarios/kosei/network.js`, `js/network.js`, `js/ui.js`）。
+  - 編成と分割併合の入口：`CONSIST_SCHEMA` / `CONSIST_OPERATION_HOOKS` / `createConsistLinkMeta` および列車・車庫プールの `consistId` / `formation` / `parentSlotIds` / `childSlotIds` 保持枠を追加（現行運用では無効・`null`）（`js/data.js`, `js/sim.js`）。
+  - 外部との境界：`externalBoundaries` / `externalPlaceNames` および `getExternalBoundary` / `getExternalPlaceNames` / `isExternalDestinationName` を追加（`scenarios/kosei/meta.js`, `js/data.js`）。
+  - 事象と判断の追加口：`EVENT_REGISTRY_META` / `DECISION_POLICIES`（判断閾値・おまかせ方針・安全ガード分離定義）および `getDecisionPolicyMeta` / `registerScenarioEvent` / `registerScenarioDecisionPolicy` を追加（`scenarios/kosei/events.js`, `js/data.js`）。
+  - 需要の持ち方：`DEMAND_PROFILE`（`enabled: false`）および `getDemandMultiplier` / `getFreightDemandConfig`（既定倍率 `1.0`）を追加（`scenarios/kosei/events.js`, `js/data.js`）。
+  - ゲーム終了判定：`endConditionPolicy`（現行は最終時刻到達＋貨物以外完了）および `getEndConditionPolicy` / `isTrainInEndScope` / `evaluateGameEndCondition` を追加し、`gameLoop` 判定と `endReason` 記録枠へ接続（`scenarios/kosei/meta.js`, `js/data.js`, `js/app.js`, `js/ui.js`）。
+  - 保存データの版管理：`storageSchemaVersions` と `getStorageSchemaVersion` / `parseVersionedStoragePayload` を追加し、業務日報・称号図鑑・音量設定・リプレイで旧データ（版番号欠損）を版1として安全に読み込む互換性を整備（`scenarios/kosei/meta.js`, `js/data.js`, `js/sound.js`, `js/ui.js`）。
+  - 各入口と `docs/PROJECT_MAP.md` に改造者・AI向けの案内コメントを追記。
+
+## Ver.1.20 (2026-12-21)
+- **盤面カメラ自動移動の緩急・対数ズーム補間・中断対応**:
+  - `animateSvgViewBox` を等速／ease-out 固定260msから、跳ね返り・行き過ぎのない `easeInOutCubic` による緩急移動へ変更（判断モーダル注目・全体表示・拡大復帰・リプレイの共通カメラ移動へ適用）（`js/renderer.js`）。
+  - 拡大率（`width`/`height`）を対数的に補間し、中心座標を同じ緩急で補間することで、見た目上のズーム速度が急に変わらないよう改善（`js/renderer.js`）。
+  - 移動時間を中心移動距離と対数ズーム変化量に応じた可変時間（450〜800ms）へ調整し、ほぼ同一位置の場合は即座にスナップするよう対応（`js/renderer.js`）。
+  - アニメーション中にピンチ・ドラッグ・ホイール操作があった時点で即座に自動移動を中止する `cancelSvgViewBoxAnim` を追加し、プレイ中およびリプレイ中の操作で引っ張られずに手動操作へ移行できるよう改善（`js/renderer.js`, `js/ui.js`）。
+
+## Ver.1.19 (2026-12-21)
+- **将来の指令キャラ選択・24時間勤務・5日キャンペーン向けの準備工事（見た目・挙動・バランス変更なし）**:
+  - シナリオ側に指令キャラ定義一覧（`DISPATCHERS` / `DEFAULT_DISPATCHER_ID`、現在は憂谷さん1名のみ）、勤務担当定義（`SHIFT_ROSTER`）、5日キャンペーン方針・連続イベント構造（`CAMPAIGN_POLICY`、未適用）を追加（`scenarios/kosei/assets.js`, `scenarios/kosei/events.js`）。
+  - エンジン側に担当キャラ解決・文言フォールバック・おまかせ判断方針・判断閾値取得ヘルパー（`getDispatcherConfig` / `getDispatcherPolicy` / `getDispatcherText` / `getConnModalThresholdMin` / `getAutoConnMaxWaitMin`）および絶対時刻から時計時刻・勤務経過分を算出するヘルパー（`getShiftClockAndElapsed`）を追加（`js/data.js`）。
+  - スタート画面・このゲームについて画面・判断モーダルのキャラ画像／名前／紹介文を現在の担当キャラ定義参照へ統一し、画像欠損時のフォールバックを維持（`index.html`, `js/app.js`, `js/ui.js`）。
+  - おまかせ判断閾値（打ち切り12分／接続待ち8分／間隔調整6分／臨時停車35分・不満45・遅延8分／待避・経路変更・区間運転・貨物抑止解除）および接続待ちモーダル切替閾値（4.5分）・自動接続待ち最大時間（8分）を担当キャラ定義から参照化（手動接続待ち上限25分および安全側・自己デッドロック回避ガードは固定維持）（`js/ui.js`, `js/sim.js`）。
+  - ゲーム状態に `dispatcherId` / `shiftRoster` / `dayIndex` / `totalDays` / `shiftStartMin` / `shiftEndMin` / `baseDifficulty` / `dayPlan` / `continuousEvent` / `campaignStats` の器を追加（現行1日勤務は1日目・全1日）（`js/sim.js`）。
+  - マスターダイヤ生成・迂回特急スロット生成へ `dayIndex` / `dayOffsetMin` の入口を追加し、既定値（1日目・オフセット0）では現行ダイヤ・`slotId` と完全一致しつつ、2日目以降の重複しない `slotId` 生成に対応（`js/data.js`, `js/sim.js`）。
+  - リプレイ出力／読込および業務日報ランキング記録へ任意の `dispatcherId` / `dayIndex`（リプレイは `totalDays` も）を追加し、旧データ欠損時は既定キャラ・1日目へ安全フォールバックするよう互換性を維持（`js/data.js`, `js/ui.js`）。
+
+## Ver.1.18 (2026-12-21)
+- **支線支障時の接続線待機遷移と自己デッドロック解消**:
+  - 接続線待機位置を持つ進路で前方支障がある場合、駅での停車時分（`dwellLeft`）および自動／手動接続待ち（`manualConn`）を支障抑止で凍結させず進行させ、完了・タイムアウト後に接続線待機へ移るよう修正（接続待ち中は「接続待ち」吹き出しを優先し、支障継続をログ出力）（`js/sim.js`）。
+  - 複々線駅・終端4線駅で同一方向・同一線群の後方列車を接続待ちする自己デッドロックを検知し、自動接続待ちの開始抑止および開始済み自動／手動接続待ちの解除（理由ログ付き）を行うよう修正。別線群・別ホームからの通常接続待ちは維持（`js/sim.js`）。
+  - 駅発車後に支障が発生した場合、待機位置手前では抑止停止せず待機位置まで進んで接続線待機へ移り（容量1を予約）、待機位置〜合流点手前では後退させずその位置で接続線待機扱いとして共有単線閉塞を占有しないよう修正。合流点以遠は単線区間内列車として扱う（`js/sim.js`, `js/network.js`）。
+  - 次駅の駅支障（`kind === 'station'`）も接続線待機対象に追加し、単線区間で次駅より先の区間支障に対する手前停止（`legProg >= 0.88`）を行わないよう修正。次駅が支障列車等で受け入れ不能な場合は接続線待機へ移り、通常の行き違い待ちおよび徐行のみの支障は現行維持（`js/sim.js`）。
 
 ## Ver.1.17 (2026-12-20)
 - **プレイ中の盤面拡大・移動と判断モーダル全体表示時の背景薄表示**:

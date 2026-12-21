@@ -16,6 +16,7 @@ registerScenarioPart('kosei', 'meta', {
     freight: 'kosei_freight_v1',
     mode: 'kosei_mode_v1',
     difficulty: 'kosei_diff_v1',
+    cameraMotion: 'kosei_camera_motion_v1',
     trophies: 'kosei_trophies_v4',
     dailyReport: 'kosei_daily_report_v1',
   },

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>江西指令 - 運行管理シミュレーター (Ver.1.27)</title>
+  <title>江西指令 - 運行管理シミュレーター (Ver.1.31)</title>
   <meta name="description" content="スマホでポチポチしてても終わる、遅延分数で判定しない鉄道指令ゲーム。" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="江西指令" />
@@ -68,6 +68,12 @@
         <g id="layer-bubbles"></g>
       </svg>
       <div class="live-zoom-bar" id="live-zoom-bar" aria-label="盤面拡大操作">
+        <div class="live-zoom-countdown" id="live-zoom-countdown" aria-live="off">
+          <span class="live-zoom-countdown-lbl">全体表示に自動復帰まで</span>
+          <span class="live-zoom-countdown-track">
+            <span class="live-zoom-countdown-fill" id="live-zoom-countdown-fill"></span>
+          </span>
+        </div>
         <button type="button" class="live-zoom-btn" id="live-zoom-btn" onclick="resetLiveZoom()" title="全体表示へ戻す" aria-label="全体表示へ戻す">全体表示</button>
       </div>
       <div class="replay-zoom-bar" id="replay-zoom-bar" aria-label="リプレイ拡大操作">
@@ -174,6 +180,14 @@
     <input type="range" class="audio-pop-slider" id="audio-se-slider" min="0" max="100" step="1" value="100" oninput="setSeVolumePercent(this.value, false, false)" onchange="setSeVolumePercent(this.value, true, true)" aria-label="効果音音量">
     <span class="audio-pop-val" id="audio-se-val">100%</span>
   </div>
+  <div class="audio-pop-row audio-pop-motion-row">
+    <span class="audio-pop-lbl audio-pop-motion-lbl">カメラ</span>
+    <div class="camera-motion-seg audio-pop-motion-seg" role="group" aria-label="カメラ移動設定">
+      <button type="button" class="camera-motion-btn active" data-camera-motion="normal" aria-pressed="true" onclick="selectCameraMotion('normal')">通常</button>
+      <button type="button" class="camera-motion-btn" data-camera-motion="reduced" aria-pressed="false" onclick="selectCameraMotion('reduced')">控えめ</button>
+      <button type="button" class="camera-motion-btn" data-camera-motion="off" aria-pressed="false" onclick="selectCameraMotion('off')">オフ</button>
+    </div>
+  </div>
 </div>
 
 <!-- DECISION INTERRUPT MODAL
@@ -269,6 +283,14 @@
       <div class="theme-seg start-theme-seg" role="group" aria-label="表示モード">
         <button type="button" class="theme-seg-btn active" data-theme-choice="dark" onclick="setTheme('dark')">ダーク</button>
         <button type="button" class="theme-seg-btn" data-theme-choice="light" onclick="setTheme('light')">ライト</button>
+      </div>
+      <div class="start-camera-motion-row">
+        <span class="start-camera-motion-lbl">カメラ移動</span>
+        <div class="camera-motion-seg start-camera-motion-seg" role="group" aria-label="カメラ移動設定">
+          <button type="button" class="camera-motion-btn active" data-camera-motion="normal" aria-pressed="true" onclick="selectCameraMotion('normal')">通常</button>
+          <button type="button" class="camera-motion-btn" data-camera-motion="reduced" aria-pressed="false" onclick="selectCameraMotion('reduced')">控えめ</button>
+          <button type="button" class="camera-motion-btn" data-camera-motion="off" aria-pressed="false" onclick="selectCameraMotion('off')">オフ</button>
+        </div>
       </div>
     </div>
     <button type="button" class="btn-primary" id="btn-start-game" onclick="startGame()">業務開始！</button>

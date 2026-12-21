@@ -6222,20 +6222,37 @@ function updateSim(dtMin) {
           const candTarget = simStepTrainsById.get(t.passingTargetId);
           const target = (candTarget && !candTarget.finished && candTarget.state !== 'toDepot' && candTarget.state !== 'pocket') ? candTarget : null;
           const isYieldingToConnHub = !!(t.connYieldAuto && target && target.manualConnHubSt === curStId);
-          const isTargetStalled = !!(target && !isYieldingToConnHub && (
+          const isTargetHardStalled = !!(target && !isYieldingToConnHub && (
             target.state === 'incident' ||
-            target.state === 'blocked' ||
             target.state === 'connWait' ||
             target.state === 'junctionWait' ||
             target.stationHoldForBlock ||
             target.freightHaltHeld ||
             target.headwayHoldUntil > game.simMin ||
             !!target.pendingSectionOpReserve ||
-            target.sectionOpHoldUntil > 0
+            target.sectionOpHoldUntil > 0 ||
+            (target.state === 'blocked' && !!getBlockingDisruptionForTrain(target))
           ));
+          let isTargetBlockedLong = false;
+          if (target && !isYieldingToConnHub && !isTargetHardStalled && target.state === 'blocked') {
+            if (t._passTargetBlockedId !== target.id) {
+              t._passTargetBlockedId = target.id;
+              t._passTargetBlockedElapsed = 0;
+            }
+            t._passTargetBlockedElapsed = (t._passTargetBlockedElapsed || 0) + dtMin;
+            if (t._passTargetBlockedElapsed >= 2.5) {
+              isTargetBlockedLong = true;
+            }
+          } else {
+            t._passTargetBlockedId = null;
+            t._passTargetBlockedElapsed = 0;
+          }
+          const isTargetStalled = isTargetHardStalled || isTargetBlockedLong;
           if (isTargetStalled) {
             t.passingTargetId = null;
             t.connYieldAuto = false;
+            t._passTargetBlockedId = null;
+            t._passTargetBlockedElapsed = 0;
             t.passReleasedStId = curStId;
             if (t.bubble && t.bubble.text && t.bubble.text.endsWith('臨時待避')) {
               t.bubble = null;
