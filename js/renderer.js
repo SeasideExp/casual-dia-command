@@ -83,10 +83,6 @@ function getBoardTheme() {
 // ---------------------------------------------------------------------------
 // SINGLE SOURCE OF TRUTH BOARD GEOMETRY BUILDER
 // ---------------------------------------------------------------------------
-const MASHU_DEPOT_OFFSET_X1 = 54;
-const MASHU_DEPOT_OFFSET_X2 = 50;
-const MASHU_DEPOT_END_Y = 526;
-
 const BOARD_GEOM = (() => {
   const rows = {};
   const stations = {};
@@ -138,10 +134,15 @@ const BOARD_GEOM = (() => {
         draw: { x, ty, pocketLen },
       };
     } else if (tb.type === 'depot') {
+      const geo = tb.geometry || {};
+      const offX1 = geo.offsetX1 !== undefined ? geo.offsetX1 : 54;
+      const offX2 = geo.offsetX2 !== undefined ? geo.offsetX2 : 50;
+      const rawEndY = geo.endY !== undefined ? geo.endY : (ty.u_side + 20);
+      const bridgeKey = geo.bridgeTrackKey || 'u_main';
       const depotY = (ty.d_main + ty.u_main) / 2;
-      const depotX1 = x + MASHU_DEPOT_OFFSET_X1;
-      const depotX2 = x + MASHU_DEPOT_OFFSET_X2;
-      const endY = Math.max(ty.u_side + 14, MASHU_DEPOT_END_Y);
+      const depotX1 = x + offX1;
+      const depotX2 = x + offX2;
+      const endY = Math.max((ty.u_side !== undefined ? ty.u_side : ty.u_main) + 14, rawEndY);
       const tHalf = sg.turnoutHalf;
       const sFlat = sg.sidingFlat;
       turnbacks[st.id] = {
@@ -166,7 +167,7 @@ const BOARD_GEOM = (() => {
             main:   [[depotX2, endY], [depotX1, depotY], [x + tHalf + 14, depotY], [x + tHalf + 4, ty.d_main], [x, ty.d_main]],
           },
         },
-        draw: { x, ty, depotY, depotX1, depotX2, endY, tHalf },
+        draw: { x, ty, depotY, depotX1, depotX2, endY, tHalf, bridgeY: ty[bridgeKey] !== undefined ? ty[bridgeKey] : ty.u_main },
       };
     } else if (tb.type === 'center_siding') {
       const midKey = (st.layout.centerSiding && st.layout.centerSiding.yKey) || 'mid';
@@ -206,13 +207,24 @@ const BOARD_GEOM = (() => {
     const toTy = toSg.row.tracksY;
     const warpStartY = fromTy.pocket !== undefined ? fromTy.pocket : fromSg.yCenter;
     const warpEndY = toTy.mid !== undefined ? toTy.mid : toSg.yCenter;
-    const warpPts = [
+    const wpControl = [
       [xFrom + 72, warpStartY],
       [BOARD_CONFIG.width - 32, warpStartY - 40],
       [BOARD_CONFIG.width - 36, warpStartY - 80],
       [xBypass - 22, warpEndY + 68],
       [xJunc, warpEndY],
     ];
+    // 2次ベジェ区間(wpControl[0]→wpControl[1]→wpControl[2])を分割ポリラインへ展開し、描画とsamplePolylineで同一頂点列を使用
+    const warpPts = [];
+    const bezSteps = 8;
+    for (let bi = 0; bi <= bezSteps; bi++) {
+      const tBez = bi / bezSteps;
+      const omt = 1 - tBez;
+      const bx = omt * omt * wpControl[0][0] + 2 * omt * tBez * wpControl[1][0] + tBez * tBez * wpControl[2][0];
+      const by = omt * omt * wpControl[0][1] + 2 * omt * tBez * wpControl[1][1] + tBez * tBez * wpControl[2][1];
+      warpPts.push([Math.round(bx * 100) / 100, Math.round(by * 100) / 100]);
+    }
+    warpPts.push(wpControl[3], wpControl[4]);
     junctions[j.id] = {
       j,
       fromSg,
@@ -230,6 +242,7 @@ const BOARD_GEOM = (() => {
 
   const quadCrossovers = {};
   const quadCrossoverList = [];
+  const throughCrossovers = {};
   for (const co of (typeof QUAD_CROSSOVERS !== 'undefined' ? QUAD_CROSSOVERS : [])) {
     const sg = stations[co.stId];
     if (!sg || sg.row.trackKind !== 'quad') continue;
@@ -266,9 +279,12 @@ const BOARD_GEOM = (() => {
     const rec = { ...co, x1, y1, x2, y2, xMain, xLoc, startMin, endMin };
     quadCrossovers[co.id] = rec;
     quadCrossoverList.push(rec);
+    if (co.isThroughCrossover && co.dir) {
+      throughCrossovers[co.dir] = rec;
+    }
   }
 
-  return { rows, stations, turnbacks, junctions, quadCrossovers, quadCrossoverList };
+  return { rows, stations, turnbacks, junctions, quadCrossovers, quadCrossoverList, throughCrossovers };
 })();
 
 function getStationSidingTrackEntry(sg, dir, trackRole = 'siding') {
@@ -342,41 +358,157 @@ function getTurnbackPolyline(stId, trackRole, mode, dir = null) {
 let currentViewBox = [...BOARD_CONFIG.defaultViewBox];
 let targetViewBox = [...BOARD_CONFIG.defaultViewBox];
 let viewBoxAnimId = null;
+let lastCameraAnimDurationMs = 0;
+
+function syncOverviewFadeDuration(camMs) {
+  let fadeMs = 0;
+  if (camMs > 0 && camMs <= 150) {
+    fadeMs = Math.min(120, Math.round(camMs));
+  } else if (camMs <= 260) {
+    fadeMs = Math.min(180, Math.round(camMs));
+  } else if (camMs > 260) {
+    fadeMs = Math.min(320, Math.round(camMs * 0.45));
+  }
+  const val = `${fadeMs}ms`;
+  const svg = document.getElementById('track-svg');
+  if (svg && svg.style) svg.style.setProperty('--overview-fade-ms', val);
+  const modal = document.getElementById('modal-decision');
+  if (modal && modal.style) modal.style.setProperty('--overview-fade-ms', val);
+}
+
+function getCameraAnimDurationMs(dist, zoomDelta) {
+  if (dist < 4 && zoomDelta < 0.01) return 0;
+  const boardDiag = Math.max(1, Math.hypot(BOARD_CONFIG.width, BOARD_CONFIG.height));
+  const distNorm = Math.min(1, dist / (boardDiag * 0.65));
+  const zoomNorm = Math.min(1, zoomDelta / Math.log(2.4));
+  const travel = Math.max(distNorm, zoomNorm);
+
+  if (travel < 0.10) {
+    // 極近距離・倍率差が小さい移動: 即時反映
+    return 0;
+  }
+  if (travel < 0.30) {
+    // 近距離の移動: 180〜260ms
+    return Math.round(180 + ((travel - 0.10) / 0.20) * 80);
+  }
+  if (travel < 0.60) {
+    // 中距離の移動: 300〜450ms
+    return Math.round(300 + ((travel - 0.30) / 0.30) * 150);
+  }
+  // 遠距離・全体表示↔駅ズーム: 500〜700ms
+  return Math.round(500 + ((travel - 0.60) / 0.40) * 200);
+}
 
 function setSvgViewBox(vb) {
   const svg = document.getElementById('track-svg');
   if (svg) svg.setAttribute('viewBox', vb.map(v => v.toFixed(1)).join(' '));
 }
 
+function cancelSvgViewBoxAnim() {
+  if (viewBoxAnimId !== null) {
+    cancelAnimationFrame(viewBoxAnimId);
+    viewBoxAnimId = null;
+  }
+  targetViewBox = [...currentViewBox];
+  lastCameraAnimDurationMs = 0;
+  syncOverviewFadeDuration(0);
+}
+
 function animateSvgViewBox(nextVb) {
-  targetViewBox = [...nextVb];
-  if (viewBoxAnimId) cancelAnimationFrame(viewBoxAnimId);
+  const clampedTarget = clampSvgViewBox(nextVb);
+  const endW = Math.max(1, clampedTarget[2]);
+  const endH = Math.max(1, clampedTarget[3]);
+  const endCx = clampedTarget[0] + endW * 0.5;
+  const endCy = clampedTarget[1] + endH * 0.5;
+
+  // 連続判断・連鎖判断で既にほぼ同じ目標へ向かって移動中なら、最初からやり直さない
+  if (viewBoxAnimId !== null && Array.isArray(targetViewBox) && targetViewBox.length >= 4) {
+    const prevTW = Math.max(1, targetViewBox[2]);
+    const prevTH = Math.max(1, targetViewBox[3]);
+    const prevTCx = targetViewBox[0] + prevTW * 0.5;
+    const prevTCy = targetViewBox[1] + prevTH * 0.5;
+    const tDist = Math.hypot(endCx - prevTCx, endCy - prevTCy);
+    const tZoomDelta = Math.max(Math.abs(Math.log(endW / prevTW)), Math.abs(Math.log(endH / prevTH)));
+    if (tDist < 12 && tZoomDelta < 0.03) {
+      return lastCameraAnimDurationMs;
+    }
+  }
+
+  targetViewBox = [...clampedTarget];
+  if (viewBoxAnimId !== null) {
+    cancelAnimationFrame(viewBoxAnimId);
+    viewBoxAnimId = null;
+  }
   const startVb = [...currentViewBox];
+  const startW = Math.max(1, startVb[2]);
+  const startH = Math.max(1, startVb[3]);
+  const startCx = startVb[0] + startW * 0.5;
+  const startCy = startVb[1] + startH * 0.5;
+  const dist = Math.hypot(endCx - startCx, endCy - startCy);
+  const logZoomW = Math.log(endW / startW);
+  const logZoomH = Math.log(endH / startH);
+  const zoomDelta = Math.max(Math.abs(logZoomW), Math.abs(logZoomH));
+
+  const duration = getCameraAnimDurationMs(dist, zoomDelta);
+  lastCameraAnimDurationMs = duration;
+  syncOverviewFadeDuration(duration);
+
+  if (duration <= 0) {
+    currentViewBox = [...clampedTarget];
+    setSvgViewBox(currentViewBox);
+    if (typeof syncLiveZoomUi === 'function') syncLiveZoomUi();
+    return 0;
+  }
+
+  const logStartW = Math.log(startW);
+  const logStartH = Math.log(startH);
   let startTime = null;
-  const duration = 260;
 
   function step(now) {
     if (startTime === null) startTime = now;
     const raw = Math.max(0, Math.min(1, (now - startTime) / duration));
-    const ease = 1 - Math.pow(1 - raw, 3);
-    currentViewBox = startVb.map((v, i) => v + (targetViewBox[i] - v) * ease);
-    setSvgViewBox(currentViewBox);
-    if (raw < 1) {
-      viewBoxAnimId = requestAnimationFrame(step);
-    } else {
+    if (raw >= 1) {
+      currentViewBox = [...targetViewBox];
+      setSvgViewBox(currentViewBox);
       viewBoxAnimId = null;
+      if (typeof syncLiveZoomUi === 'function') syncLiveZoomUi();
+      return;
     }
+    const ease = raw < 0.5
+      ? 4 * raw * raw * raw
+      : 1 - Math.pow(-2 * raw + 2, 3) / 2;
+    const w = Math.abs(logZoomW) < 1e-6 ? endW : Math.exp(logStartW + logZoomW * ease);
+    const h = Math.abs(logZoomH) < 1e-6 ? endH : Math.exp(logStartH + logZoomH * ease);
+    const cx = startCx + (endCx - startCx) * ease;
+    const cy = startCy + (endCy - startCy) * ease;
+    currentViewBox = [cx - w * 0.5, cy - h * 0.5, w, h];
+    setSvgViewBox(currentViewBox);
+    viewBoxAnimId = requestAnimationFrame(step);
   }
   viewBoxAnimId = requestAnimationFrame(step);
+  return duration;
+}
+
+function getSvgBottomPad(h) {
+  const maxH = BOARD_CONFIG.height;
+  if (!Number.isFinite(h) || h >= maxH) return 0;
+  // ズーム深度に応じて連続的に下部余白を広げ、不連続なジャンプを防ぐ
+  const zoomDepth = Math.max(0, Math.min(1, (maxH - h) / Math.max(1, maxH - 176)));
+  return Math.round(280 * Math.min(1, zoomDepth * 4));
 }
 
 function clampSvgViewBox(vb) {
+  if (!Array.isArray(vb) || vb.length < 4 ||
+      !Number.isFinite(vb[0]) || !Number.isFinite(vb[1]) ||
+      !Number.isFinite(vb[2]) || !Number.isFinite(vb[3])) {
+    return [...BOARD_CONFIG.defaultViewBox];
+  }
   const maxW = BOARD_CONFIG.width;
   const maxH = BOARD_CONFIG.height;
   const w = Math.max(180, Math.min(maxW, vb[2]));
   const h = Math.max(176, Math.min(maxH, vb[3]));
   // 最下段（稲肥〜舞原）拡大時に画面下部の別窓より上へ盤面を引き上げられるよう下部余白を許容する
-  const bottomPad = h < maxH - 1 ? 280 : 0;
+  const bottomPad = getSvgBottomPad(h);
   const x = Math.max(0, Math.min(maxW - w, vb[0]));
   const y = Math.max(0, Math.min(maxH + bottomPad - h, vb[1]));
   return [x, y, w, h];
@@ -397,24 +529,32 @@ function setSvgViewBoxImmediate(vb) {
 function clientToSvgCoords(clientX, clientY) {
   const svg = document.getElementById('track-svg');
   if (!svg) return { x: BOARD_CONFIG.width * 0.5, y: BOARD_CONFIG.height * 0.5 };
+  const vb = currentViewBox || BOARD_CONFIG.defaultViewBox;
+  const maxY = BOARD_CONFIG.height + getSvgBottomPad(vb[3]);
   const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
   if (ctm && typeof ctm.inverse === 'function') {
-    const pt = svg.createSVGPoint();
-    pt.x = clientX;
-    pt.y = clientY;
-    const svgPt = pt.matrixTransform(ctm.inverse());
-    return {
-      x: Math.max(0, Math.min(BOARD_CONFIG.width, svgPt.x)),
-      y: Math.max(0, Math.min(BOARD_CONFIG.height, svgPt.y)),
-    };
+    const det = ctm.a * ctm.d - ctm.b * ctm.c;
+    if (Number.isFinite(det) && Math.abs(det) > 1e-8) {
+      try {
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = clientY;
+        const svgPt = pt.matrixTransform(ctm.inverse());
+        if (Number.isFinite(svgPt.x) && Number.isFinite(svgPt.y)) {
+          return {
+            x: Math.max(0, Math.min(BOARD_CONFIG.width, svgPt.x)),
+            y: Math.max(0, Math.min(maxY, svgPt.y)),
+          };
+        }
+      } catch (e) {}
+    }
   }
   const rect = svg.getBoundingClientRect();
-  const vb = currentViewBox || BOARD_CONFIG.defaultViewBox;
   const fx = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
   const fy = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
   return {
     x: Math.max(0, Math.min(BOARD_CONFIG.width, vb[0] + fx * vb[2])),
-    y: Math.max(0, Math.min(BOARD_CONFIG.height, vb[1] + fy * vb[3])),
+    y: Math.max(0, Math.min(maxY, vb[1] + fy * vb[3])),
   };
 }
 
@@ -458,6 +598,11 @@ function zoomToStation(stId) {
 
 function resetZoom() {
   animateSvgViewBox(BOARD_CONFIG.defaultViewBox);
+}
+
+function isBoardViewZoomed(vb = currentViewBox) {
+  if (!Array.isArray(vb) || vb.length < 4) return false;
+  return vb[2] < BOARD_CONFIG.width * 0.96 || vb[3] < BOARD_CONFIG.height * 0.96;
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +727,7 @@ function resetBoardRenderCache() {
       boardDomCache.depotLblEls[stId] = document.getElementById(`depot-wait-label-${stId}`);
     }
   }
+  if (boardDomCache.gH) boardDomCache.gH.innerHTML = '';
   boardRenderState.hazardsHtml = null;
   boardRenderState.activeRoutesHtml = null;
   boardRenderState.activeTracksHtml = null;
@@ -623,7 +769,8 @@ function drawStaticBoard() {
     });
 
     if (th.showBezels) {
-      for (const bx of [228, 420, 612]) {
+      const dividers = Array.isArray(BOARD_CONFIG.panelDividers) ? BOARD_CONFIG.panelDividers : [];
+      for (const bx of dividers) {
         bgParts.push(`<line x1="${bx}" y1="0" x2="${bx}" y2="${BOARD_CONFIG.height}" stroke="${th.bezelCol}" stroke-width="1.2" />`);
       }
     }
@@ -840,11 +987,12 @@ function drawStaticBoard() {
       tParts.push(path(`M ${x + 12} ${ty.u_loc} L ${x + 30} ${ty.pocket}`, 3.0));
       tParts.push(line(x + pocketLen, ty.pocket - 5, x + pocketLen, ty.pocket + 5, 3.4, th.pocketStop));
     } else if (tb.type === 'depot') {
-      const { x, ty, depotY, depotX1, depotX2, endY, tHalf } = tb.draw;
+      const { x, ty, depotY, depotX1, depotX2, endY, tHalf, bridgeY } = tb.draw;
+      const bY = bridgeY !== undefined ? bridgeY : ty.u_main;
       tParts.push(path(`M ${x + tHalf + 4} ${ty.d_main} L ${x + tHalf + 14} ${depotY} L ${depotX1} ${depotY} L ${depotX2} ${endY}`, 3.0));
       tParts.push(line(x + tHalf + 4, ty.u_main, x + tHalf + 14, depotY, 3.0));
-      tParts.push(`<rect x="${depotX1 - 8}" y="${ty.u_main - 7}" width="16" height="14" fill="${th.depotMaskBg}" />`);
-      tParts.push(line(depotX1 - 12, ty.u_main, depotX1 + 12, ty.u_main, 3.4));
+      tParts.push(`<rect x="${depotX1 - 8}" y="${bY - 7}" width="16" height="14" fill="${th.depotMaskBg}" />`);
+      tParts.push(line(depotX1 - 12, bY, depotX1 + 12, bY, 3.4));
       tParts.push(`<text x="${depotX2 - 2}" y="${endY + 14}" text-anchor="middle" fill="${th.depotText}" font-size="11.5" font-weight="900">車庫へ</text>`);
       tParts.push(`<text id="depot-wait-label-${stId}" x="${depotX2 - 2}" y="${endY + 48}" text-anchor="middle" fill="${th.depotWaitText}" font-size="11" font-weight="800"></text>`);
     }
@@ -862,8 +1010,9 @@ function drawStaticBoard() {
     tParts.push(`<circle cx="${dLead[2][0]}" cy="${dLead[2][1]}" r="3.5" fill="${th.juncDot}" />`);
 
     const wp = jg.warpPts;
-    tParts.push(`<path d="M ${wp[0][0]} ${wp[0][1]} Q ${wp[1][0]} ${wp[1][1]} ${wp[2][0]} ${wp[2][1]} L ${wp[3][0]} ${wp[3][1]} L ${wp[4][0]} ${wp[4][1]}" fill="none" stroke="${th.warpIdle}" stroke-width="2.0" stroke-dasharray="6 5" opacity="0.82" />`);
-    tParts.push(`<circle cx="${wp[4][0]}" cy="${wp[4][1]}" r="3.2" fill="${th.juncDot}" />`);
+    const wpPathD = wp.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0]} ${p[1]}`).join(' ');
+    tParts.push(`<path d="${wpPathD}" fill="none" stroke="${th.warpIdle}" stroke-width="2.0" stroke-dasharray="6 5" opacity="0.82" />`);
+    tParts.push(`<circle cx="${wp[wp.length - 1][0]}" cy="${wp[wp.length - 1][1]}" r="3.2" fill="${th.juncDot}" />`);
     if (jg.j.waitBay && jg.uWarp > 0) {
       const s = Math.max(0, Math.min(1, jg.j.waitBay.waitProg / jg.uWarp));
       const wPt = s >= 0.35
@@ -883,7 +1032,7 @@ function drawStaticBoard() {
     const fs = isSingle ? tier.branchFontSize : tier.labelFontSize;
     const labelY = sg.row.labelY;
 
-    sParts.push(`<text x="${sg.x}" y="${labelY}" text-anchor="middle" fill="${isMajor ? th.stMajorText : th.stSubText}" font-size="${fs}" font-weight="${isMajor ? 900 : 700}">${st.name}</text>`);
+    sParts.push(`<text data-st-id="${st.id}" x="${sg.x}" y="${labelY}" text-anchor="middle" fill="${isMajor ? th.stMajorText : th.stSubText}" font-size="${fs}" font-weight="${isMajor ? 900 : 700}">${st.name}</text>`);
     if (!st.crowdTarget) {
       sParts.push(`<rect x="${sg.x - 14}" y="${labelY + 7}" width="28" height="4.5" rx="2" fill="${th.crowdTrackBg}" /><rect id="crowd-${st.id}" x="${sg.x - 14}" y="${labelY + 7}" width="0" height="4.5" rx="2" fill="${th.crowdLow}" />`);
     }
@@ -933,15 +1082,28 @@ function buildLiveBoardView(focusOverride = null) {
       if (pendingDecision.connTrain && typeof pendingDecision.connTrain.id === 'number') targetIds.add(pendingDecision.connTrain.id);
       if (pendingDecision.higher && typeof pendingDecision.higher.id === 'number') targetIds.add(pendingDecision.higher.id);
       if (pendingDecision.obstacleTrain && typeof pendingDecision.obstacleTrain.id === 'number') targetIds.add(pendingDecision.obstacleTrain.id);
+      if (pendingDecision.behindLate && typeof pendingDecision.behindLate.id === 'number') targetIds.add(pendingDecision.behindLate.id);
+      if (Array.isArray(pendingDecision.targetTrains)) {
+        for (const ttItem of pendingDecision.targetTrains) {
+          if (ttItem && typeof ttItem.id === 'number') targetIds.add(ttItem.id);
+        }
+      }
     }
   }
   const hasTargetFocus = targetIds.size > 0;
+  const targetSingleBlocks = hasTargetFocus ? new Set() : null;
+  const targetPocketIndices = hasTargetFocus ? new Set() : null;
+  const targetJunctionIds = hasTargetFocus ? new Set() : null;
+  const targetSidingKeys = hasTargetFocus ? new Set() : null;
+  const targetQuadCoIds = hasTargetFocus ? new Set() : null;
 
   for (const t of game.trains) {
     if (t.finished) continue;
+    const isTargetTrain = hasTargetFocus && targetIds.has(t.id);
     for (let bi = 0; bi < singleBlocks.length; bi++) {
-      if (!activeBlockFlags[bi] && isTrainInsideSingleBlock(t, singleBlocks[bi])) {
+      if (isTrainInsideSingleBlock(t, singleBlocks[bi])) {
         activeBlockFlags[bi] = true;
+        if (isTargetTrain && targetSingleBlocks) targetSingleBlocks.add(bi);
       }
     }
     if (t.state === 'pocket' && t.pocketPhase === 'waiting' && depotWaitCounts[t.pocketStId] !== undefined) {
@@ -949,16 +1111,22 @@ function buildLiveBoardView(focusOverride = null) {
     }
     if ((t.state === 'pocket' || t.state === 'toDepot') && t.pocketPts && t.pocketPts.length > 1) {
       const tb = BOARD_GEOM.turnbacks[t.pocketStId];
+      const pIdx = activePockets.length;
       if (t.state === 'pocket' && t.pocketPhase === 'waiting' && tb && tb.idlePts) {
         activePockets.push(tb.idlePts);
       } else {
         activePockets.push(t.pocketPts);
       }
+      if (isTargetTrain && targetPocketIndices) targetPocketIndices.add(pIdx);
     } else {
       const leg = getCurrentLeg(t);
-      if (leg && leg.isJunction && !litJunc.has(leg.junctionId)) {
-        litJunc.add(leg.junctionId);
-        activeJunctions.push({ junctionId: leg.junctionId, dir: leg.dir });
+      if (leg && leg.isJunction) {
+        const jKey = `${leg.junctionId}:${leg.dir}`;
+        if (!litJunc.has(jKey)) {
+          litJunc.add(jKey);
+          activeJunctions.push({ junctionId: leg.junctionId, dir: leg.dir });
+        }
+        if (isTargetTrain && targetJunctionIds) targetJunctionIds.add(jKey);
       }
       const targetStIds = [];
       if (isTrainAtStation(t)) targetStIds.push(t.currentStationId);
@@ -989,32 +1157,48 @@ function buildLiveBoardView(focusOverride = null) {
           litSidings.add(key);
           activeSidings.push({ stId, dir: t.dir, role });
         }
+        if (isTargetTrain && targetSidingKeys) targetSidingKeys.add(key);
       }
+      const isLineMatchForCo = (coObj, physObj) => {
+        if (!coObj || !physObj) return false;
+        const coSt = getStation(coObj.stId);
+        return !!(coSt && coSt.lineId === physObj.lineId);
+      };
       if (t.quadReroute && typeof getTrainPhysicalContinuum === 'function') {
         const rr = t.quadReroute;
         const phys = getPhysCached(t);
-        if (phys && phys.lineId === 'main') {
+        const divCo = rr.divId && BOARD_GEOM.quadCrossovers ? BOARD_GEOM.quadCrossovers[rr.divId] : null;
+        if (phys && (!divCo || isLineMatchForCo(divCo, phys))) {
           const showDiv = rr.dir === 'down' ? (phys.contMin <= rr.divEndMin) : (phys.contMin >= rr.divEndMin);
           const showMrg = rr.dir === 'down'
             ? (phys.contMin >= rr.divStartMin && phys.contMin <= rr.mrgEndMin)
             : (phys.contMin <= rr.divStartMin && phys.contMin >= rr.mrgEndMin);
-          if (showDiv && rr.divId && !litQuadCo.has(rr.divId)) {
-            litQuadCo.add(rr.divId);
-            activeQuadCrossovers.push(rr.divId);
+          if (showDiv && rr.divId) {
+            if (!litQuadCo.has(rr.divId)) {
+              litQuadCo.add(rr.divId);
+              activeQuadCrossovers.push(rr.divId);
+            }
+            if (isTargetTrain && targetQuadCoIds) targetQuadCoIds.add(rr.divId);
           }
-          if (showMrg && rr.mrgId && !litQuadCo.has(rr.mrgId)) {
-            litQuadCo.add(rr.mrgId);
-            activeQuadCrossovers.push(rr.mrgId);
+          if (showMrg && rr.mrgId) {
+            if (!litQuadCo.has(rr.mrgId)) {
+              litQuadCo.add(rr.mrgId);
+              activeQuadCrossovers.push(rr.mrgId);
+            }
+            if (isTargetTrain && targetQuadCoIds) targetQuadCoIds.add(rr.mrgId);
           }
         }
       }
       if (t.isThroughService && t.dir === 'up' && typeof getTrainPhysicalContinuum === 'function') {
-        const upDivCo = BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers.up_div_kurie_w;
+        const upDivCo = BOARD_GEOM.throughCrossovers && BOARD_GEOM.throughCrossovers[t.dir];
         const phys = getPhysCached(t);
-        if (upDivCo && phys && phys.lineId === 'main' && !litQuadCo.has('up_div_kurie_w')) {
+        if (upDivCo && phys && isLineMatchForCo(upDivCo, phys)) {
           if (phys.contMin <= upDivCo.startMin + 0.35 && phys.contMin >= upDivCo.endMin - 0.15) {
-            litQuadCo.add('up_div_kurie_w');
-            activeQuadCrossovers.push('up_div_kurie_w');
+            if (!litQuadCo.has(upDivCo.id)) {
+              litQuadCo.add(upDivCo.id);
+              activeQuadCrossovers.push(upDivCo.id);
+            }
+            if (isTargetTrain && targetQuadCoIds) targetQuadCoIds.add(upDivCo.id);
           }
         }
       }
@@ -1024,10 +1208,13 @@ function buildLiveBoardView(focusOverride = null) {
       if (approachCoId && typeof getTrainPhysicalContinuum === 'function') {
         const approachCo = BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers[approachCoId];
         const phys = getPhysCached(t);
-        if (approachCo && phys && phys.lineId === 'main' && !litQuadCo.has(approachCoId)) {
+        if (approachCo && phys && isLineMatchForCo(approachCo, phys)) {
           if (phys.contMin >= approachCo.startMin - 0.35 && phys.contMin <= approachCo.endMin + 0.15) {
-            litQuadCo.add(approachCoId);
-            activeQuadCrossovers.push(approachCoId);
+            if (!litQuadCo.has(approachCoId)) {
+              litQuadCo.add(approachCoId);
+              activeQuadCrossovers.push(approachCoId);
+            }
+            if (isTargetTrain && targetQuadCoIds) targetQuadCoIds.add(approachCoId);
           }
         }
       }
@@ -1038,10 +1225,13 @@ function buildLiveBoardView(focusOverride = null) {
         const exitTt = getTrainType(getActiveTypeId(t, leg));
         const upMrgCo = BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers[exitCoId];
         const phys = getPhysCached(t);
-        if (exitTt && exitTt.trackGroup !== 'local' && upMrgCo && phys && phys.lineId === 'main' && !litQuadCo.has(exitCoId)) {
+        if (exitTt && exitTt.trackGroup !== 'local' && upMrgCo && phys && isLineMatchForCo(upMrgCo, phys)) {
           if (phys.contMin <= upMrgCo.startMin + 0.35 && phys.contMin >= upMrgCo.endMin - 0.15) {
-            litQuadCo.add(exitCoId);
-            activeQuadCrossovers.push(exitCoId);
+            if (!litQuadCo.has(exitCoId)) {
+              litQuadCo.add(exitCoId);
+              activeQuadCrossovers.push(exitCoId);
+            }
+            if (isTargetTrain && targetQuadCoIds) targetQuadCoIds.add(exitCoId);
           }
         }
       }
@@ -1055,8 +1245,8 @@ function buildLiveBoardView(focusOverride = null) {
     const isDecisionTarget = hasTargetFocus && targetIds.has(t.id);
     const isDecisionDimmed = hasTargetFocus && !isDecisionTarget;
     const bubble = t.bubble
-      ? { text: t.bubble.text, color: t.bubble.color, compact: !!t.bubble.compact }
-      : (t.isLastTrain ? { text: '終電', color: '#7c3aed', compact: true } : null);
+      ? { text: t.bubble.text, color: t.bubble.color, compact: !!t.bubble.compact, blink: !!t.bubble.blink }
+      : (t.isLastTrain ? { text: '終電', color: '#7c3aed', compact: true, blink: false } : null);
     trains.push({
       id: t.id,
       x: Math.round(posInfo.x * 10) / 10,
@@ -1066,7 +1256,7 @@ function buildLiveBoardView(focusOverride = null) {
       isJunctionWarp: !!posInfo.isJunctionWarp,
       isPocket: !!posInfo.isPocket,
       shortName: tt.shortName,
-      badgeFill: activeTypeId === 'deadhead' ? tt.color : (t.colorOverride || (t.isBranchService ? (LINES.tsuka.trainColor || '#059669') : tt.color)),
+      badgeFill: activeTypeId === 'deadhead' ? tt.color : (t.colorOverride || (t.isBranchService ? ((LINES && Object.values(LINES).find(l => l.isBranchLine && l.trainColor)?.trainColor) || '#059669') : tt.color)),
       dest: getDestName(t),
       isSpecial: t.state === 'incident',
       isExtra: !!(tt.canExtraStop && t.extraStop),
@@ -1097,7 +1287,7 @@ function buildLiveBoardView(focusOverride = null) {
     ? focusOverride
     : (pendingDecision && pendingDecision.focusSt ? pendingDecision.focusSt : null);
 
-  return {
+  const viewObj = {
     activeSingleBlocks,
     activePockets,
     activeJunctions,
@@ -1109,18 +1299,36 @@ function buildLiveBoardView(focusOverride = null) {
     trains,
     focusSt,
   };
+  if (hasTargetFocus) {
+    viewObj.decisionTargetRoutes = {
+      singleBlocks: targetSingleBlocks,
+      pockets: targetPocketIndices,
+      junctions: targetJunctionIds,
+      sidings: targetSidingKeys,
+      quadCrossovers: targetQuadCoIds,
+    };
+  }
+  return viewObj;
 }
 
 // ---------------------------------------------------------------------------
 // ACTIVE TRACK CIRCUITS (在線赤点灯 / 進路開通黄・青点灯 / 単線閉塞点灯)
 // ---------------------------------------------------------------------------
-function renderActiveTracksFromView(view, th = getBoardTheme(), dimDelay = false) {
+function renderActiveTracksFromView(view, th = getBoardTheme(), dimDelay = false, isOverview = false) {
   const gA = boardDomCache.gA || (boardDomCache.gA = document.getElementById('layer-active-tracks'));
   if (!gA) return;
   ensureActiveTrackSubgroups(gA);
   const gRoutes = boardDomCache.gARoutes;
   const gOcc = boardDomCache.gAOcc;
   const routeParts = [];
+  const tRoutes = (isOverview && view.decisionTargetRoutes) ? view.decisionTargetRoutes : null;
+  const pushRoute = (markup, isTarget) => {
+    if (tRoutes && !isTarget) {
+      routeParts.push(`<g opacity="0.24">${markup}</g>`);
+    } else {
+      routeParts.push(markup);
+    }
+  };
 
   for (const blkIdx of (view.activeSingleBlocks || [])) {
     const blk = NETWORK.singleBlocks[blkIdx];
@@ -1131,40 +1339,62 @@ function renderActiveTracksFromView(view, th = getBoardTheme(), dimDelay = false
       const lx = Math.min(sgL.x, sgR.x) + 23;
       const rx = Math.max(sgL.x, sgR.x) - 23;
       if (rx > lx) {
-        routeParts.push(`<line x1="${lx}" y1="${sgL.row.tracksY.mid}" x2="${rx}" y2="${sgL.row.tracksY.mid}" stroke="${th.trackSingleLock}" stroke-width="3.8" stroke-linecap="round" opacity="0.88" />`);
+        const isTarget = !!(tRoutes && tRoutes.singleBlocks && tRoutes.singleBlocks.has(blkIdx));
+        pushRoute(`<line x1="${lx}" y1="${sgL.row.tracksY.mid}" x2="${rx}" y2="${sgL.row.tracksY.mid}" stroke="${th.trackSingleLock}" stroke-width="3.8" stroke-linecap="round" opacity="0.88" />`, isTarget);
       }
     }
   }
 
-  for (const pts of (view.activePockets || [])) {
-    if (pts && pts.length > 1) {
-      const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0]} ${p[1]}`).join(' ');
-      routeParts.push(`<path d="${d}" fill="none" stroke="${th.trackRoute}" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.9" />`);
+  (view.activePockets || []).forEach((pts, pIdx) => {
+    if (Array.isArray(pts) && pts.length > 1) {
+      const validPts = pts
+        .filter(p => Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+        .map(p => [Number(p[0]), Number(p[1])]);
+      if (validPts.length > 1) {
+        const d = validPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0]} ${p[1]}`).join(' ');
+        const isTarget = !!(tRoutes && tRoutes.pockets && tRoutes.pockets.has(pIdx));
+        pushRoute(`<path d="${d}" fill="none" stroke="${th.trackRoute}" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.9" />`, isTarget);
+      }
     }
-  }
+  });
 
   for (const jn of (view.activeJunctions || [])) {
+    if (!jn || typeof jn.junctionId !== 'string') continue;
     const jg = BOARD_GEOM.junctions[jn.junctionId];
-    if (!jg) continue;
+    if (!jg || !jg.fromLead) continue;
     const lead = jg.fromLead[jn.dir];
     const wp = jg.warpPts;
-    routeParts.push(`<line x1="${lead[0][0]}" y1="${lead[0][1]}" x2="${lead[1][0]}" y2="${lead[1][1]}" stroke="${th.trackRoute}" stroke-width="3.6" stroke-linecap="round" />`);
-    routeParts.push(`<line x1="${lead[1][0]}" y1="${lead[1][1]}" x2="${lead[2][0]}" y2="${lead[2][1]}" stroke="${th.trackRoute}" stroke-width="2.6" stroke-dasharray="6 4" stroke-linecap="round" />`);
-    routeParts.push(`<path d="M ${wp[0][0]} ${wp[0][1]} Q ${wp[1][0]} ${wp[1][1]} ${wp[2][0]} ${wp[2][1]} L ${wp[3][0]} ${wp[3][1]} L ${wp[4][0]} ${wp[4][1]}" fill="none" stroke="${th.trackRoute}" stroke-width="2.6" stroke-dasharray="6 4" />`);
+    if (!Array.isArray(lead) || lead.length < 3 || !Array.isArray(wp) || wp.length < 2) continue;
+    const allFinite = lead.every(p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])) &&
+      wp.every(p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+    if (!allFinite) continue;
+    const jKey = `${jn.junctionId}:${jn.dir}`;
+    const isTarget = !!(tRoutes && tRoutes.junctions && tRoutes.junctions.has(jKey));
+    const wpPathD = wp.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0]} ${p[1]}`).join(' ');
+    pushRoute(
+      `<line x1="${lead[0][0]}" y1="${lead[0][1]}" x2="${lead[1][0]}" y2="${lead[1][1]}" stroke="${th.trackRoute}" stroke-width="3.6" stroke-linecap="round" />`
+      + `<line x1="${lead[1][0]}" y1="${lead[1][1]}" x2="${lead[2][0]}" y2="${lead[2][1]}" stroke="${th.trackRoute}" stroke-width="2.6" stroke-dasharray="6 4" stroke-linecap="round" />`
+      + `<path d="${wpPathD}" fill="none" stroke="${th.trackRoute}" stroke-width="2.6" stroke-dasharray="6 4" />`,
+      isTarget
+    );
   }
 
   for (const sid of (view.activeSidings || [])) {
     const sg = BOARD_GEOM.stations[sid.stId];
     if (!sg || (sg.row.trackKind !== 'double' && sg.row.trackKind !== 'quad')) continue;
-    const g = getStationSidingGeometry(sg, sid.dir, sid.role || 'siding');
+    const role = sid.role || 'siding';
+    const g = getStationSidingGeometry(sg, sid.dir, role);
     if (!g) continue;
-    routeParts.push(`<path d="M ${g.x1} ${g.mainY} L ${g.x2} ${g.sidingY} L ${g.x3} ${g.sidingY} L ${g.x4} ${g.mainY}" fill="none" stroke="${th.trackRoute}" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" />`);
+    const key = `${sid.stId}:${sid.dir}:${role}`;
+    const isTarget = !!(tRoutes && tRoutes.sidings && tRoutes.sidings.has(key));
+    pushRoute(`<path d="M ${g.x1} ${g.mainY} L ${g.x2} ${g.sidingY} L ${g.x3} ${g.sidingY} L ${g.x4} ${g.mainY}" fill="none" stroke="${th.trackRoute}" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" />`, isTarget);
   }
 
   for (const coId of (view.activeQuadCrossovers || [])) {
     const co = BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers[coId];
     if (!co) continue;
-    routeParts.push(`<line x1="${co.x1}" y1="${co.y1}" x2="${co.x2}" y2="${co.y2}" stroke="${th.trackRoute}" stroke-width="3.8" stroke-linecap="round" opacity="0.92" />`);
+    const isTarget = !!(tRoutes && tRoutes.quadCrossovers && tRoutes.quadCrossovers.has(coId));
+    pushRoute(`<line x1="${co.x1}" y1="${co.y1}" x2="${co.x2}" y2="${co.y2}" stroke="${th.trackRoute}" stroke-width="3.8" stroke-linecap="round" opacity="0.92" />`, isTarget);
   }
 
   if (view.focusSt && BOARD_GEOM.stations[view.focusSt]) {
@@ -1268,26 +1498,22 @@ function computeTrackYOnRow(row, x, t, activeTypeId) {
         }
       }
     }
-    if (t && t.isThroughService) {
-      if (t.dir === 'down') return mainY;
-      const co = BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers.up_div_kurie_w;
-      if (co) {
-        if (x <= co.x1) return locY;
-        if (x >= co.x2) return mainY;
-        return lerp(locY, mainY, (x - co.x1) / (co.x2 - co.x1));
-      }
-      return locY;
-    }
+    // 優先順位を sim.js の getBaseQuadTrackGroupAtCont と完全一致させる
     let baseY = null;
-    const approachCoId = (t && typeof getTurnbackApproachCrossoverId === 'function')
-      ? getTurnbackApproachCrossoverId(t, t.end)
-      : null;
-    if (approachCoId) {
-      const co = BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers[approachCoId];
-      if (co) {
-        if (x <= co.x1) baseY = mainY;
-        else if (x >= co.x2) baseY = locY;
-        else baseY = lerp(mainY, locY, (x - co.x1) / (co.x2 - co.x1));
+    if (t && t.quadTrackGroupOverride) {
+      baseY = t.quadTrackGroupOverride === 'local' ? locY : mainY;
+    }
+    if (baseY === null) {
+      const approachCoId = (t && tt.trackGroup !== 'local' && typeof getTurnbackApproachCrossoverId === 'function')
+        ? getTurnbackApproachCrossoverId(t, t.end)
+        : null;
+      if (approachCoId) {
+        const co = BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers[approachCoId];
+        if (co) {
+          if (x <= co.x1) baseY = mainY;
+          else if (x >= co.x2) baseY = locY;
+          else baseY = lerp(mainY, locY, (x - co.x1) / (co.x2 - co.x1));
+        }
       }
     }
     if (baseY === null) {
@@ -1305,11 +1531,22 @@ function computeTrackYOnRow(row, x, t, activeTypeId) {
         }
       }
     }
-    if (baseY === null && t && t.quadTrackGroupOverride) {
-      baseY = t.quadTrackGroupOverride === 'local' ? locY : mainY;
+    if (baseY === null && t && t.isThroughService) {
+      if (t.dir === 'down') {
+        baseY = mainY;
+      } else {
+        const co = BOARD_GEOM.throughCrossovers && BOARD_GEOM.throughCrossovers[t.dir];
+        if (co) {
+          if (x <= co.x1) baseY = locY;
+          else if (x >= co.x2) baseY = mainY;
+          else baseY = lerp(locY, mainY, (x - co.x1) / (co.x2 - co.x1));
+        } else {
+          baseY = locY;
+        }
+      }
     }
     const rr = t.quadReroute;
-    if (rr && rr.dir === t.dir && (baseY === null || baseY === mainY)) {
+    if (rr && rr.dir === t.dir && (baseY === mainY || (baseY === null && tt.trackGroup !== 'local'))) {
       if (t.dir === 'down') {
         if (x > rr.divXMain && x < rr.mrgXMain) {
           if (x < rr.divXLoc) return lerp(mainY, locY, (x - rr.divXMain) / (rr.divXLoc - rr.divXMain));
@@ -1505,7 +1742,7 @@ function renderTrainIcon(x, y, t, forceRight = null) {
     y,
     isRight,
     shortName: tt.shortName,
-    badgeFill: activeTypeId === 'deadhead' ? tt.color : (t.colorOverride || (t.isBranchService ? (LINES.tsuka.trainColor || '#059669') : tt.color)),
+    badgeFill: activeTypeId === 'deadhead' ? tt.color : (t.colorOverride || (t.isBranchService ? ((LINES && Object.values(LINES).find(l => l.isBranchLine && l.trainColor)?.trainColor) || '#059669') : tt.color)),
     dest: getDestName(t),
     isSpecial: t.state === 'incident',
     isExtra: !!(tt.canExtraStop && t.extraStop),
@@ -1533,8 +1770,21 @@ function resetHoldBubbleBlink() {
   holdBubbleBlinkPhase = 0;
 }
 
-function renderBoardView(view, th = getBoardTheme(), dimDelay = false) {
+function renderBoardView(view, th = getBoardTheme(), dimDelay = false, isOverview = false) {
   if (!view) return;
+  const svgEl = boardDomCache.svg || (boardDomCache.svg = document.getElementById('track-svg'));
+  if (svgEl) {
+    svgEl.classList.toggle('is-decision-overview', !!isOverview);
+    const focusStId = isOverview && view.focusSt ? String(view.focusSt) : null;
+    const prevFocus = svgEl.querySelectorAll('#layer-stations text.is-decision-focus-st');
+    prevFocus.forEach(el => {
+      if (el.getAttribute('data-st-id') !== focusStId) el.classList.remove('is-decision-focus-st');
+    });
+    if (focusStId) {
+      const targetLbl = svgEl.querySelector(`#layer-stations text[data-st-id="${focusStId}"]`);
+      if (targetLbl) targetLbl.classList.add('is-decision-focus-st');
+    }
+  }
 
   // 1. Hazards（単駅・単区間・複数連続区間・段またぎ・予告フェーズ対応・差分更新で点滅リセット抑止）
   const gH = boardDomCache.gH || (boardDomCache.gH = document.getElementById('layer-hazards'));
@@ -1637,7 +1887,7 @@ function renderBoardView(view, th = getBoardTheme(), dimDelay = false) {
   const gT = boardDomCache.gT || (boardDomCache.gT = document.getElementById('layer-trains'));
   const gB = boardDomCache.gB || (boardDomCache.gB = document.getElementById('layer-bubbles'));
   ensureTrainAndBubbleSubgroups(gT, gB);
-  renderActiveTracksFromView(view, th, dimDelay);
+  renderActiveTracksFromView(view, th, dimDelay, isOverview);
 
   const gTDim = boardDomCache.gTDim;
   const gTFront = boardDomCache.gTFront;
@@ -1655,7 +1905,7 @@ function renderBoardView(view, th = getBoardTheme(), dimDelay = false) {
     seenTrains.add(id);
     const dimmed = !!tr.isDecisionDimmed;
     const dInt = Math.round(tr.delay || 0);
-    const tSig = `${th.id}|${tr.isRight ? 1 : 0}|${tr.shortName}|${tr.badgeFill}|${tr.dest}|${tr.isSpecial ? 1 : 0}|${tr.isExtra ? 1 : 0}|${tr.isDecisionTarget ? 1 : 0}|${dimDelay ? 1 : 0}|${dInt}`;
+    const tSig = `${th.id}|${tr.isRight ? 1 : 0}|${tr.shortName}|${tr.badgeFill}|${tr.dest}|${tr.isSpecial ? 1 : 0}|${tr.isExtra ? 1 : 0}|${tr.isDecisionTarget ? 1 : 0}|${dimmed ? 1 : 0}|${dimDelay ? 1 : 0}|${dInt}`;
     const tTx = `translate(${tr.x.toFixed(1)},${tr.y.toFixed(1)})`;
 
     let tEntry = trainPool.get(id);
@@ -1690,7 +1940,7 @@ function renderBoardView(view, th = getBoardTheme(), dimDelay = false) {
       }
     }
 
-    const isHoldText = !!(tr.bubble && tr.bubble.text === '抑止！');
+    const isHoldText = !!(tr.bubble && (tr.bubble.blink || tr.bubble.text === '抑止！'));
     if (isHoldText) hasHold = true;
     if (tr.bubble && (!isHoldText || showHoldBubble)) {
       seenBubbles.add(id);
@@ -1765,5 +2015,6 @@ function renderBoard() {
     game._lastStepView.phaseIdx === game.phaseIdx)
     ? game._lastStepView
     : buildLiveBoardView();
-  renderBoardView(view, getBoardTheme(), !!pendingDecision);
+  const isOverview = !!(pendingDecision && typeof decisionZoomOverview !== 'undefined' && decisionZoomOverview);
+  renderBoardView(view, getBoardTheme(), !!pendingDecision, isOverview);
 }

@@ -54,7 +54,13 @@ function recordStationServicePass(dir, stId) {
 }
 
 function isFreightTrain(tOrTpl) {
-  return !!(tOrTpl && (tOrTpl.typeId || tOrTpl.type) === 'freight');
+  if (!tOrTpl) return false;
+  const tid = tOrTpl.typeId || tOrTpl.type;
+  if (typeof getTrainType === 'function' && tid) {
+    const tt = getTrainType(tid);
+    if (tt && tt.isFreight !== undefined) return !!tt.isFreight;
+  }
+  return tid === 'freight';
 }
 
 function isTrainPassengerCapable(tOrTpl) {
@@ -186,7 +192,8 @@ function recordEventCount(eventId) {
     }
   }
   const band = getActiveTimeBand();
-  if (eventId === 'final_conn_wait' || (eventId === 'maibara_conn_wait' && band && band.isFinalBand)) {
+  const ev = (typeof getAccidentEvent === 'function') ? getAccidentEvent(eventId) : null;
+  if (ev && (ev.countsAsFinalConnWait || (ev.countsAsFinalConnWaitOnlyInFinalBand && band && band.isFinalBand))) {
     game.stats.finalConnWaitCount++;
   }
 }
@@ -249,7 +256,7 @@ function captureReplayFrame(force = false, focusSt = null) {
     if (typeof buildLiveBoardView === 'function') {
       const snap = attachReplayFrameMeta(buildLiveBoardView(focusSt !== null ? focusSt : prev.focusSt), prev.orderMin);
       rep.frames[rep.frames.length - 1] = snap;
-      if (focusSt === null && !pendingDecision) {
+      if (focusSt === null && !pendingDecision && !game._inUpdateSimStep) {
         game._lastStepView = snap;
         game._lastStepViewSimMin = game.simMin;
       }
@@ -271,7 +278,7 @@ function captureReplayFrame(force = false, focusSt = null) {
     orderMin
   );
   rep.frames.push(snap);
-  if (focusSt === null && !pendingDecision) {
+  if (focusSt === null && !pendingDecision && !game._inUpdateSimStep) {
     game._lastStepView = snap;
     game._lastStepViewSimMin = game.simMin;
   }
@@ -311,19 +318,75 @@ function canOpenDecisionNow(phase) {
   return true;
 }
 
+function createCampaignStatsContainer(totalDays = 1) {
+  return {
+    totalDays: Math.max(1, Math.floor(Number(totalDays) || 1)),
+    days: [],
+    totals: null,
+  };
+}
+
+function getActiveShiftAssignment(absMin = null, runState = null) {
+  const src = runState || game;
+  if (!src) return null;
+  const roster = Array.isArray(src.shiftRoster) && src.shiftRoster.length > 0
+    ? src.shiftRoster
+    : (typeof SHIFT_ROSTER !== 'undefined' && Array.isArray(SHIFT_ROSTER) ? SHIFT_ROSTER : []);
+  if (roster.length === 0) return null;
+  const curMin = (typeof absMin === 'number' && Number.isFinite(absMin)) ? absMin : src.simMin;
+  const startMin = typeof src.shiftStartMin === 'number' ? src.shiftStartMin : curMin;
+  const elapsed = curMin - startMin;
+  for (const slot of roster) {
+    if (!slot || typeof slot !== 'object') continue;
+    const sMin = typeof slot.startAbsMin === 'number'
+      ? slot.startAbsMin
+      : startMin + (typeof slot.startOffsetMin === 'number' ? slot.startOffsetMin : 0);
+    const eMin = typeof slot.endAbsMin === 'number'
+      ? slot.endAbsMin
+      : (typeof slot.endOffsetMin === 'number' ? startMin + slot.endOffsetMin : Infinity);
+    if (curMin >= sMin && curMin < eMin) return slot;
+  }
+  return roster[0] || null;
+}
+
 function createState(modeId = null) {
   const resolvedMode = GAME_MODES[modeId] ? modeId : (typeof selectedGameMode !== 'undefined' && GAME_MODES[selectedGameMode] ? selectedGameMode : 'split');
   const firstPhase = resolvedMode === 'continuous' ? CONTINUOUS_PHASE : PHASES[0];
+  const lastPhase = resolvedMode === 'continuous' ? CONTINUOUS_PHASE : (PHASES[PHASES.length - 1] || firstPhase);
   const startMin = firstPhase.startMin;
+  const shiftEndMin = lastPhase.endMin;
   const resolvedDiff = DIFFICULTIES[selectedDifficulty] ? selectedDifficulty : 'normal';
-  const isCursedEx = (resolvedMode === 'continuous' && resolvedDiff === 'cursed' && Math.random() < 0.18);
+  const diffCfgForEx = DIFFICULTIES[resolvedDiff];
+  const exCfg = (diffCfgForEx && diffCfgForEx.exMode) ? diffCfgForEx.exMode : null;
+  const isCursedEx = !!(exCfg && (!exCfg.mode || exCfg.mode === resolvedMode) && Math.random() < (exCfg.chance || 0));
+  const defaultDispatcherId = typeof getDefaultDispatcherId === 'function' ? getDefaultDispatcherId() : 'default';
+  const shiftRoster = (typeof SHIFT_ROSTER !== 'undefined' && Array.isArray(SHIFT_ROSTER))
+    ? SHIFT_ROSTER.map(r => ({ ...r }))
+    : [];
   return {
     running: false,
     paused: false,
     userPaused: false,
     mode: resolvedMode,
     difficulty: resolvedDiff,
+    baseDifficulty: resolvedDiff,
     isCursedEx,
+    dispatcherId: defaultDispatcherId,
+    shiftRoster,
+    dayIndex: 1,
+    // 準備工事（曜日とダイヤ日）: 勤務日・ダイヤ日・曜日・日種別を分離保持（現行は1日目・通常日・曜日未設定）
+    shiftDay: 1,
+    serviceDay: 1,
+    startWeekday: null,
+    weekday: null,
+    dayKind: 'normal',
+    totalDays: 1,
+    shiftStartMin: startMin,
+    shiftEndMin,
+    dayPlan: [{ dayIndex: 1, shiftDay: 1, serviceDay: 1, startWeekday: null, weekday: null, dayKind: 'normal', difficulty: resolvedDiff, isCursedEx, continuousEvent: null }],
+    continuousEvent: null,
+    endReason: null,
+    campaignStats: createCampaignStatsContainer(1),
     freightEnabled: typeof isFreightFeatureEnabled === 'function' ? isFreightFeatureEnabled() : true,
     speed: 1,
     phaseIdx: 0,
@@ -407,7 +470,13 @@ function createState(modeId = null) {
       timedPhaseBusy: 0,
       maxFullCrowdStations: 0,
       rainWarningMissCount: 0,
-      longestWaitByLine: { main: null, tsuka: null },
+      longestWaitByLine: (() => {
+        const map = {};
+        const ids = typeof getReportLineIds === 'function' ? getReportLineIds() : Object.keys(LINES || {});
+        for (const lid of ids) map[lid] = null;
+        return map;
+      })(),
+      byStation: {},
       eventCounts: {},
       sysCounts: { vehicle: 0, line: 0, external: 0, total: 0 },
     },
@@ -979,14 +1048,19 @@ function hasActiveSectionOpHalt(lineId) {
   return isSectionOpReturnSideClear(lineId, tbStId, destStId);
 }
 
-function isKonanSectionOpBusy(excludeTrainId = null) {
+function isInlineSectionOpBusy(stId, excludeTrainId = null) {
   if (!game || !Array.isArray(game.trains)) return false;
-  return game.trains.some(x => !x.finished && x.id !== excludeTrainId && !!x.pendingSectionOpKonan);
+  return game.trains.some(x => {
+    if (x.finished || x.id === excludeTrainId || !x.pendingSectionOpInline) return false;
+    return !stId || x.pendingSectionOpInline.stId === stId;
+  });
 }
 
 function buildSectionOpSlot(stId, oppDir, endStId, depAtSt) {
   const st = getStation(stId);
-  const isBranch = !!(st && LINES[st.lineId] && LINES[st.lineId].isBranchLine);
+  const line = st && LINES ? LINES[st.lineId] : null;
+  const isBranch = !!(line && line.isBranchLine);
+  const fg = (line && line.defaultFleetGroup) ? line.defaultFleetGroup : (typeof getFleetGroup === 'function' ? getFleetGroup({ typeId: 'local', lineId: st ? st.lineId : null, isBranchService: isBranch }) : 'local');
   return {
     depAtSt,
     slotId: null,
@@ -1001,14 +1075,14 @@ function buildSectionOpSlot(stId, oppDir, endStId, depAtSt) {
       end: endStId,
       dir: oppDir,
       isBranchService: isBranch,
-      fleetGroup: isBranch ? 'branch_local' : 'local',
+      fleetGroup: fg,
     },
   };
 }
 
 function evaluateSectionOpCandidate(t, stId, nextTypeId, phase, options = {}) {
   if (!options.allowWhilePending && !canOpenDecisionNow(phase)) return null;
-  if (!t || isEffectivelyLastTrain(t) || t.askedSectionOp) return null;
+  if (!t || stId === t.end || isEffectivelyLastTrain(t) || t.askedSectionOp) return null;
   if (nextTypeId === 'express' || t.typeId === 'express') return null; // 特急は対象外
   const nextTT = getTrainType(nextTypeId);
   if (!nextTT || !nextTT.canCarryPassengers) return null;
@@ -1129,7 +1203,7 @@ function evaluateSectionOpCandidate(t, stId, nextTypeId, phase, options = {}) {
       turnbackStId: trig.turnbackStId,
       destStId: trig.turnbackDest,
       intervalMin: trig.intervalMin || 5.0,
-      busy: isKonanSectionOpBusy(t.id),
+      busy: isInlineSectionOpBusy(trig.turnbackStId || stId, t.id),
       busyLabel: `${st.name}折返し待機中`,
     };
   }
@@ -1138,6 +1212,7 @@ function evaluateSectionOpCandidate(t, stId, nextTypeId, phase, options = {}) {
 
 function executeImmediateCenterSidingTurnback(t, tbStId, destStId, oppDir) {
   if (!t) return false;
+  flushTrainDelay(t);
   const actualDep = game.simMin;
   t.dir = oppDir;
   t.typeId = 'local';
@@ -1198,15 +1273,25 @@ function executeImmediateCenterSidingTurnback(t, tbStId, destStId, oppDir) {
   t.askedConn = {};
   t.autoConnDone = {};
   t.askedHeadwaySt = null;
-  t.askedExtraStop = false;
+  t.askedExtraStop = {};
+  t.extraStop = false;
+  t.headwayHoldUntil = 0;
+  t.holdHigherForLower = null;
+  t.pendingSpecial = null;
+  t.quadReroute = null;
+  t.askedReroute = {};
+  t.connections = [];
+  t.yieldOriginHigherId = null;
   t.askedSectionOp = false;
   t.askedSectionOpImmediate = false;
   t.sectionOpHoldUntil = 0;
   t.sectionOpHoldDone = false;
   t.pendingSectionOpReserve = null;
+  t.passReleasedStId = null;
   clearManualConnState(t);
   t.state = 'running';
   t._posDirty = true;
+  recordStationServicePass(oppDir, tbStId);
   if (game.stats) {
     game.stats.sectionOpCount = (game.stats.sectionOpCount || 0) + 1;
     game.stats.fleetDrift++;
@@ -1250,13 +1335,23 @@ function promoteCenterSidingReservation(t) {
   return true;
 }
 
-function applyKonanSectionOpTurnback(t, depT) {
+function applyInlineSectionOpTurnback(t, stId, depT) {
+  flushTrainDelay(t);
+  const st = getStation(stId);
+  const trig = (st && st.layout && st.layout.sectionOpTrigger) || {};
+  const destStId = trig.turnbackDest || stId;
+  const line = st && LINES ? LINES[st.lineId] : null;
+  const isBranch = !!(line && line.isBranchLine);
+  const newDir = (t.dir === 'up') ? 'down' : 'up';
+  const fg = (line && line.defaultFleetGroup) ? line.defaultFleetGroup : 'local';
+  const destSt = getStation(destStId);
+  const destLabel = trig.turnbackDestName || (destSt ? destSt.name : destStId);
   const actualDep = Math.max(game.simMin, depT);
-  t.dir = 'down';
+  t.dir = newDir;
   t.typeId = 'local';
   t.type = 'local';
-  t.isBranchService = true;
-  t.fleetGroup = 'branch_local';
+  t.isBranchService = isBranch;
+  t.fleetGroup = fg;
   t.serviceId = null;
   t.via = null;
   t.idSuffix = null;
@@ -1276,20 +1371,20 @@ function applyKonanSectionOpTurnback(t, depT) {
   t.slotId = `section_op:${t.id}:${Math.round(actualDep * 10)}`;
 
   const sched = buildTrainSchedule({
-    dir: 'down',
+    dir: newDir,
     typeId: 'local',
-    start: 'konan',
-    end: 'tsuka',
-    isBranchService: true,
+    start: stId,
+    end: destStId,
+    isBranchService: isBranch,
   }, actualDep);
-  t.start = 'konan';
-  t.end = 'tsuka';
+  t.start = stId;
+  t.end = destStId;
   t.legs = sched.legs;
   t.legRunTimes = sched.legRunTimes;
   t.legIdx = 0;
   t.legProg = 0;
-  t.currentStationId = 'konan';
-  t.visitedStations = new Set(['konan']);
+  t.currentStationId = stId;
+  t.visitedStations = new Set([stId]);
   t.depMin = actualDep;
   t.schedArr = sched.schedArr;
   t.schedDep = sched.schedDep;
@@ -1309,7 +1404,7 @@ function applyKonanSectionOpTurnback(t, depT) {
   t.connYieldAuto = false;
   t.stationHoldForBlock = false;
   t.passWaitElapsed = 0;
-  clearManualConnState(t);
+  t.passReleasedStId = null;
   t.connections = [];
   t.stationTracks = {};
   t.decidedTrack = {};
@@ -1321,17 +1416,17 @@ function applyKonanSectionOpTurnback(t, depT) {
   t.askedConn = {};
   t.autoConnDone = {};
   t.askedHeadwaySt = null;
-  t.askedExtraStop = false;
+  t.askedExtraStop = {};
   t.state = 'dwelling';
   t.dwellLeft = Math.max(0.2, actualDep - game.simMin);
   t._posDirty = true;
   t.bubble = {
-    text: '折り返し 津家行',
-    color: '#0284c7',
+    text: `折り返し ${destLabel}行`,
+    color: trig.turnbackBubbleColor || '#0284c7',
     untilMin: actualDep + 3,
   };
-  resetStationWaitChannel(t, 'konan', 'local');
-  recordStationServicePass('down', 'konan');
+  resetStationWaitChannel(t, stId, 'local');
+  recordStationServicePass(newDir, stId);
 }
 
 function isDynamicTrackStation(stId, dir) {
@@ -1529,9 +1624,12 @@ function recordLongestWaitGapIfNeeded(ch) {
   const gap = game.simMin - ch.lastResetMin;
   if (gap < 11) return;
   if (!game.stats.longestWaitByLine) {
-    game.stats.longestWaitByLine = { main: null, tsuka: null };
+    game.stats.longestWaitByLine = {};
+    const ids = typeof getReportLineIds === 'function' ? getReportLineIds() : Object.keys(LINES || {});
+    for (const lid of ids) game.stats.longestWaitByLine[lid] = null;
   }
-  const lineKey = (ch.lineId === 'tsuka') ? 'tsuka' : 'main';
+  const reportIds = typeof getReportLineIds === 'function' ? getReportLineIds() : Object.keys(LINES || {});
+  const lineKey = reportIds.includes(ch.lineId) ? ch.lineId : (reportIds[0] || ch.lineId);
   const cur = game.stats.longestWaitByLine[lineKey];
   const gapRounded = Math.round(gap);
   if (!cur || gap > cur.gapMinRaw) {
@@ -1631,7 +1729,7 @@ function doesTrainServeChannel(t, ch) {
     return doesSlotServeChannel(t.pendingPocketSlot.tpl, ch);
   }
   if (t.state === 'pocket') {
-    if (t.pocketReleaseTpl) return doesSlotServeChannel(t.pocketReleaseTpl, ch);
+    if (t.pocketReleaseTpl && Array.isArray(t.pocketReleaseTpl.legs)) return doesSlotServeChannel(t.pocketReleaseTpl, ch);
     if (!t.pocketIsOriginDeparture) {
       if (t.pocketStId && t.pocketReleaseEnd && NETWORK && typeof NETWORK.findRouteLegs === 'function') {
         const legs = NETWORK.findRouteLegs(t.pocketStId, t.pocketReleaseEnd);
@@ -1724,8 +1822,21 @@ function createTrain(tpl, depMin, initDelay = 0) {
   const sched = canReuseSched ? tpl : buildTrainSchedule(tpl, depMin);
   const t = {
     id: game.nextTrainId++,
+    dayIndex: tpl.dayIndex || (game && game.dayIndex) || 1,
+    serviceDay: tpl.serviceDay || tpl.dayIndex || (game && game.serviceDay) || 1,
+    shiftDay: tpl.shiftDay || tpl.dayIndex || (game && game.shiftDay) || 1,
+    dayKind: tpl.dayKind || (game && game.dayKind) || 'normal',
     slotId: tpl.slotId || `${tpl.serviceId || 'custom'}:${depMin}:${Math.random()}`,
+    // 追加準備工事（編成と分割併合の入口）: 現行運用では null（分割併合・両数表示は無効）
+    consistId: tpl.consistId || null,
+    formation: tpl.formation ? { ...tpl.formation } : null,
+    parentSlotIds: Array.isArray(tpl.parentSlotIds) ? [...tpl.parentSlotIds] : null,
+    childSlotIds: Array.isArray(tpl.childSlotIds) ? [...tpl.childSlotIds] : null,
     trainNo: tpl.trainNo || '0000L',
+    // 準備工事（列番表示）: 内部ID（trainNo / slotId）とは独立。現行は null・非表示。
+    displayTrainNo: tpl.displayTrainNo || null,
+    displayTrainNoBranch: tpl.displayTrainNoBranch || null,
+    altDisplayTrainNos: Array.isArray(tpl.altDisplayTrainNos) ? [...tpl.altDisplayTrainNos] : null,
     serviceId: tpl.serviceId || null,
     lineId: tpl.lineId || (getStation(tpl.start) ? getStation(tpl.start).lineId : 'main'),
     dir: tpl.dir,
@@ -1739,6 +1850,8 @@ function createTrain(tpl, depMin, initDelay = 0) {
     colorOverride: tpl.colorOverride || null,
     fleetGroup: tpl.fleetGroup || null,
     freightGrade: tpl.freightGrade || null,
+    subGrade: tpl.subGrade || null,
+    speedProfile: tpl.speedProfile || null,
     priority: tpl.priority !== undefined ? tpl.priority : null,
     sundayCancel: !!tpl.sundayCancel,
     lowExternalDelay: !!tpl.lowExternalDelay,
@@ -1755,6 +1868,8 @@ function createTrain(tpl, depMin, initDelay = 0) {
     mandatoryStops: tpl.mandatoryStops || null,
     stopStations: tpl.stopStations || null,
 
+    depMin,
+    localDepMin: Number.isFinite(tpl.localDepMin) ? tpl.localDepMin : depMin,
     legs: sched.legs,
     legRunTimes: sched.legRunTimes,
     legIdx: 0,
@@ -1787,14 +1902,14 @@ function createTrain(tpl, depMin, initDelay = 0) {
     autoConnDone: {},      // { [hubStId]: true }
     askedPassing: {},      // { [stId]: true }
     askedHeadwaySt: null,
-    askedExtraStop: false,
+    askedExtraStop: {},
     askedSectionOp: false,
     askedSectionOpImmediate: false,
     sectionOpHoldUntil: 0,
     sectionOpHoldDone: false,
     sectionOpHoldLineId: null,
     pendingSectionOpReserve: null,
-    pendingSectionOpKonan: null,
+    pendingSectionOpInline: null,
     quadReroute: null,
     askedReroute: {},
 
@@ -1819,6 +1934,7 @@ function createTrain(tpl, depMin, initDelay = 0) {
     pocketReleaseMin: 0,
     pocketReleaseSlotId: null,
     pocketReleaseTrainNo: null,
+    pocketReleaseDisplayTrainNo: null,
     pocketReleaseDestName: null,
     pocketReleaseEnd: null,
     pocketReleaseIsOrigin: false,
@@ -1900,7 +2016,8 @@ function findNextScheduledOppositeSlot(stId, dir, typeId, minTime) {
       }
     }
   }
-  const fallbackEnd = st && LINES[st.lineId] ? (oppDir === 'up' ? LINES[st.lineId].stations[0] : LINES[st.lineId].stations[LINES[st.lineId].stations.length - 1]) : 'rakujo';
+  const defaultTerm = (typeof ACTIVE_SCENARIO !== 'undefined' && ACTIVE_SCENARIO && ACTIVE_SCENARIO.meta && ACTIVE_SCENARIO.meta.defaultTerminusStationId) || (STATIONS_LIST[0] ? STATIONS_LIST[0].id : '');
+  const fallbackEnd = st && LINES[st.lineId] ? (oppDir === 'up' ? LINES[st.lineId].stations[0] : LINES[st.lineId].stations[LINES[st.lineId].stations.length - 1]) : defaultTerm;
   return best || { depAtSt: minTime + 10, slotId: null, trainNo: null, isOrigin: false, end: fallbackEnd, destName: null, tpl: null };
 }
 
@@ -1938,6 +2055,7 @@ function findScheduledTurnbackServiceSlot(stId, oppDir, serviceId, minTime, allo
           depAtSt,
           slotId: tpl.slotId,
           trainNo: tpl.trainNo,
+          displayTrainNo: tpl.displayTrainNo || null,
           isOrigin: true,
           end: tpl.end,
           destName: tpl.destName || null,
@@ -1960,6 +2078,7 @@ function enterTurnbackPocket(t, stId, slot, pocketPhase = 'entering', trackRole 
   t.pocketReleaseMin = slot.depAtSt;
   t.pocketReleaseSlotId = slot.slotId;
   t.pocketReleaseTrainNo = slot.trainNo;
+  t.pocketReleaseDisplayTrainNo = slot.displayTrainNo || null;
   t.pocketReleaseDestName = slot.destName || null;
   t.pocketReleaseEnd = slot.end;
   t.pocketReleaseIsOrigin = !!slot.isOrigin;
@@ -2013,6 +2132,8 @@ function releaseTrainToFleetPool(trainOrTpl, stId) {
   pool.push({
     readyMin: game.simMin + prep,
     fromTrainNo: trainOrTpl.trainNo || null,
+    consistId: trainOrTpl.consistId || null,
+    formation: trainOrTpl.formation ? { ...trainOrTpl.formation } : null,
   });
   pool.sort((a, b) => a.readyMin - b.readyMin);
 }
@@ -2121,14 +2242,31 @@ function initFleetPoolsForPhase(phase) {
   }
 }
 
-const DEPOT_EXIT_LEAD_MIN = 2.0; // 所定発車の2分前から車庫出庫可否を審査
-const DEPOT_EXIT_DUR_MIN = 1.5;  // 車庫→ホーム据付の所要分
+const DEPOT_EXIT_LEAD_MIN = 2.0; // 所定発車の2分前から車庫出庫可否を審査（未指定時既定）
+const DEPOT_EXIT_DUR_MIN = 1.5;  // 車庫→ホーム据付の所要分（未指定時既定）
 
-function shouldOriginUseMashuDepot(tpl) {
-  if (!tpl || tpl.start !== 'mashu') return false;
+function getDepotConfig(stId) {
+  const st = getStation(stId);
+  if (st && st.layout && st.layout.turnback && st.layout.turnback.type === 'depot') {
+    return st.layout.turnback;
+  }
+  return null;
+}
+
+function getDepotExitLeadMin(stId) {
+  const tb = getDepotConfig(stId);
+  return (tb && typeof tb.exitLeadMin === 'number') ? tb.exitLeadMin : DEPOT_EXIT_LEAD_MIN;
+}
+
+function getDepotExitDurMin(stId) {
+  const tb = getDepotConfig(stId);
+  return (tb && typeof tb.exitDurMin === 'number') ? tb.exitDurMin : DEPOT_EXIT_DUR_MIN;
+}
+
+function shouldOriginUseDepot(tpl) {
+  if (!tpl || !tpl.start) return false;
   if (typeof isExternalOriginSlot === 'function' && isExternalOriginSlot(tpl)) return false;
-  const st = getStation('mashu');
-  return !!(st && st.layout && st.layout.turnback && st.layout.turnback.type === 'depot');
+  return !!getDepotConfig(tpl.start);
 }
 
 function isFirstLegHaltedByDisruption(tpl) {
@@ -2154,24 +2292,27 @@ function hasAvailableFleetForSlot(tpl) {
 }
 
 /**
- * 馬洲車庫からの出庫可否判定（種別不問の物理2線空き確認＋車庫単線/東側分岐競合回避＋入庫優先）
+ * 車庫からの出庫可否判定（種別不問の物理2線空き確認＋車庫単線/喉元分岐競合回避＋入庫優先）
  */
-function evaluateMashuDepotExit(tpl) {
-  if (isStationDisrupted('mashu', tpl.typeId)) return { ok: false, reason: 'disrupted' };
+function evaluateDepotExit(stId, tpl) {
+  const tb = getDepotConfig(stId);
+  if (!tb) return { ok: false, reason: 'no_depot' };
+  if (isStationItselfDisrupted(stId, tpl.typeId)) return { ok: false, reason: 'disrupted' };
   if (isFirstLegHaltedByDisruption(tpl)) return { ok: false, reason: 'first_leg_halted' };
 
-  // 1. 車庫引込線・東側分岐の単線作業中、またはホーム上で入庫直前の終着列車がいる場合は入庫優先
+  // 1. 車庫引込線・分岐の単線作業中、またはホーム上で入庫直前の終着列車がいる場合は入庫優先
   const depotLeadBusy = game.trains.some(o => {
     if (o.finished) return false;
-    if (o.state === 'toDepot' && o.pocketStId === 'mashu') return true;
-    if (o.state === 'pocket' && o.pocketStId === 'mashu' && (o.pocketPhase === 'entering' || o.pocketPhase === 'exiting')) return true;
-    if (o.end === 'mashu' && shouldTerminusEnterDepot(o, 'mashu') && isTrainAtStation(o) && o.currentStationId === 'mashu' && o.dwellLeft <= 0.4) {
+    if (o.state === 'toDepot' && o.pocketStId === stId) return true;
+    if (o.state === 'pocket' && o.pocketStId === stId && (o.pocketPhase === 'entering' || o.pocketPhase === 'exiting')) return true;
+    if (o.end === stId && shouldTerminusEnterDepot(o, stId) && isTrainAtStation(o) && o.currentStationId === stId && o.dwellLeft <= 0.4) {
       return true;
     }
     return false;
   });
   if (depotLeadBusy) return { ok: false, reason: 'depot_lead_busy' };
 
+  const throat = tb.throatGuard || null;
   const dir = tpl.dir;
   let mainBusy = false;
   let sidingBusy = false;
@@ -2179,8 +2320,8 @@ function evaluateMashuDepotExit(tpl) {
   for (const o of game.trains) {
     if (o.finished || o.dir !== dir || o.state === 'toDepot') continue;
     if (o.state === 'pocket') {
-      if (o.pocketStId === 'mashu' && o.pocketPhase === 'exiting') {
-        const tk = getStationAssignedTrack(o, 'mashu');
+      if (o.pocketStId === stId && o.pocketPhase === 'exiting') {
+        const tk = getStationAssignedTrack(o, stId);
         if (tk === 'siding') sidingBusy = true;
         else mainBusy = true;
       }
@@ -2188,19 +2329,23 @@ function evaluateMashuDepotExit(tpl) {
     }
 
     const oLeg = getCurrentLeg(o);
-    // 東側シーサース分岐の横断干渉を回避（上り進入直前／下り発車直後）
-    if (dir === 'up' && oLeg && oLeg.toSt === 'mashu' && o.legProg >= 0.72) {
-      return { ok: false, reason: 'east_throat_inbound' };
-    }
-    if (dir === 'down' && oLeg && oLeg.fromSt === 'mashu' && o.legProg < 0.25) {
-      return { ok: false, reason: 'east_throat_outbound' };
+    // 喉元シーサース分岐の横断干渉を回避（上り進入直前／下り発車直後）
+    if (throat) {
+      const upProg = typeof throat.upApproachProg === 'number' ? throat.upApproachProg : 0.72;
+      const downProg = typeof throat.downDepartProg === 'number' ? throat.downDepartProg : 0.25;
+      if (dir === 'up' && oLeg && oLeg.toSt === stId && o.legProg >= upProg) {
+        return { ok: false, reason: 'east_throat_inbound' };
+      }
+      if (dir === 'down' && oLeg && oLeg.fromSt === stId && o.legProg < downProg) {
+        return { ok: false, reason: 'east_throat_outbound' };
+      }
     }
 
-    const atMashu = isTrainAtStation(o) && o.currentStationId === 'mashu';
-    const approachingMashu = !!(oLeg && oLeg.toSt === 'mashu' && o.legProg >= 0.45);
-    const proxClose = getProximityToStation(o, 'mashu') <= 0.45;
-    if (atMashu || approachingMashu || proxClose) {
-      const tk = getStationAssignedTrack(o, 'mashu');
+    const atDepotSt = isTrainAtStation(o) && o.currentStationId === stId;
+    const approachingDepotSt = !!(oLeg && oLeg.toSt === stId && o.legProg >= 0.45);
+    const proxClose = getProximityToStation(o, stId) <= 0.45;
+    if (atDepotSt || approachingDepotSt || proxClose) {
+      const tk = getStationAssignedTrack(o, stId);
       if (tk === 'siding') sidingBusy = true;
       else mainBusy = true;
     }
@@ -2216,39 +2361,40 @@ function evaluateMashuDepotExit(tpl) {
   return { ok: true, trackRole };
 }
 
-function spawnMashuOriginFromDepot(tpl, dep, trackRole, initProg = 0) {
+function spawnOriginFromDepot(stId, tpl, dep, trackRole, initProg = 0) {
   const tr = createTrain(tpl, dep, 0);
-  tr.stationTracks['mashu'] = trackRole;
-  tr.decidedTrack['mashu'] = true;
-  tr.sidingPlan['mashu'] = (trackRole === 'siding');
+  tr.stationTracks[stId] = trackRole;
+  tr.decidedTrack[stId] = true;
+  tr.sidingPlan[stId] = (trackRole === 'siding');
 
   if (initProg >= 1) {
-    tr.visitedStations = new Set(['mashu']);
+    tr.visitedStations = new Set([stId]);
     tr.state = 'dwelling';
     tr.dwellLeft = Math.max(0.25, dep - game.simMin);
     tr.delay = Math.max(0, game.simMin - dep);
     tr.reportedDelay = tr.delay;
-    resetStationWaitChannel(tr, 'mashu', tpl.typeId);
+    resetStationWaitChannel(tr, stId, tpl.typeId);
     if (getTrainType(tpl.typeId).canCarryPassengers) {
-      recordStationServicePass(tpl.dir, 'mashu');
+      recordStationServicePass(tpl.dir, stId);
     }
     return tr;
   }
 
   tr.visitedStations = new Set();
   tr.state = 'pocket';
-  tr.pocketStId = 'mashu';
+  tr.pocketStId = stId;
   tr.pocketPhase = 'exiting';
   tr.pocketProg = Math.max(0, Math.min(0.99, initProg));
   tr.pocketReleaseMin = dep;
   tr.pocketReleaseSlotId = tpl.slotId;
   tr.pocketReleaseTrainNo = tpl.trainNo;
+  tr.pocketReleaseDisplayTrainNo = tpl.displayTrainNo || null;
   tr.pocketReleaseDestName = tpl.destName || null;
   tr.pocketReleaseEnd = tpl.end;
   tr.pocketReleaseIsOrigin = true;
   tr.pocketReleaseTpl = tpl;
   tr.pocketIsOriginDeparture = true;
-  tr.pocketPts = getTurnbackPolyline('mashu', trackRole, 'exit', tpl.dir);
+  tr.pocketPts = getTurnbackPolyline(stId, trackRole, 'exit', tpl.dir);
   tr.delay = Math.max(0, game.simMin - dep);
   tr.reportedDelay = 0;
   return tr;
@@ -2256,7 +2402,7 @@ function spawnMashuOriginFromDepot(tpl, dep, trackRole, initProg = 0) {
 
 function canStationAcceptDeparture(tpl) {
   const startStId = tpl.start;
-  if (isStationDisrupted(startStId, tpl.typeId)) return false;
+  if (isStationItselfDisrupted(startStId, tpl.typeId)) return false;
   if (isFirstLegHaltedByDisruption(tpl)) return false;
 
   const tt = getTrainType(tpl.typeId);
@@ -2416,9 +2562,9 @@ function spawnTrainWithOriginEvents(tpl, dep, initDelay, originWaitEvents, phase
 // ---------------------------------------------------------------------------
 function buildTimetableRuntimeIndexes(timetable) {
   const triggerList = timetable.map(tpl => {
-    const isMashuDepotOrigin = shouldOriginUseMashuDepot(tpl);
-    const triggerMin = isMashuDepotOrigin ? (tpl.depMin - DEPOT_EXIT_LEAD_MIN) : tpl.depMin;
-    return { tpl, triggerMin, isMashuDepotOrigin };
+    const isDepotOrigin = shouldOriginUseDepot(tpl);
+    const triggerMin = isDepotOrigin ? (tpl.depMin - getDepotExitLeadMin(tpl.start)) : tpl.depMin;
+    return { tpl, triggerMin, isDepotOrigin };
   });
   triggerList.sort((a, b) => a.triggerMin - b.triggerMin);
 
@@ -2505,14 +2651,18 @@ function prePopulatePhase(phase) {
     const dep = tpl.depMin;
     const key = tpl.slotId;
     if (dep >= phase.startMin) {
-      // 馬洲始発便で開始直後（2分以内）に発車するものは出庫途中または据付済みとして配置
-      if (shouldOriginUseMashuDepot(tpl) && dep < phase.startMin + DEPOT_EXIT_LEAD_MIN) {
-        const gate = evaluateMashuDepotExit(tpl);
-        const fleet = gate.ok ? tryConsumeFleetForSlot(tpl) : { ok: false };
-        if (gate.ok && fleet.ok) {
-          game.spawnedKeys.add(key);
-          const elapsed = phase.startMin - (dep - DEPOT_EXIT_LEAD_MIN);
-          spawnMashuOriginFromDepot(tpl, dep, gate.trackRole, elapsed / DEPOT_EXIT_DUR_MIN);
+      // 車庫始発便で開始直後に発車するものは出庫途中または据付済みとして配置
+      if (shouldOriginUseDepot(tpl)) {
+        const exitLead = getDepotExitLeadMin(tpl.start);
+        const exitDur = getDepotExitDurMin(tpl.start);
+        if (dep < phase.startMin + exitLead) {
+          const gate = evaluateDepotExit(tpl.start, tpl);
+          const fleet = gate.ok ? tryConsumeFleetForSlot(tpl) : { ok: false };
+          if (gate.ok && fleet.ok) {
+            game.spawnedKeys.add(key);
+            const elapsed = phase.startMin - (dep - exitLead);
+            spawnOriginFromDepot(tpl.start, tpl, dep, gate.trackRole, elapsed / exitDur);
+          }
         }
       }
       continue;
@@ -2668,7 +2818,8 @@ function spawnScheduledTrains() {
         const originName = getStation(entry.tpl.start).name;
         const typeName = getTrainType(entry.tpl.typeId).name;
         const dInt = Math.round(tr.delay);
-        const dirAreaLabel = entry.tpl.dir === 'up' ? '以東遅れ' : '以西遅れ';
+        const extLabels = (typeof ACTIVE_SCENARIO !== 'undefined' && ACTIVE_SCENARIO && ACTIVE_SCENARIO.meta && ACTIVE_SCENARIO.meta.externalDelayLabels) || {};
+        const dirAreaLabel = extLabels[entry.tpl.dir] || (entry.tpl.dir === 'up' ? '以東遅れ' : '以西遅れ');
         const heldBubble = entry.heldOutsideHalt
           ? (dInt >= 1 ? `抑止による +${dInt}分` : '抑止による')
           : `${originName}${dirAreaLabel} +${dInt}分`;
@@ -2721,10 +2872,10 @@ function spawnScheduledTrains() {
       cancelSupersededPendingDepartures(tpl);
     }
 
-    if (item.isMashuDepotOrigin) {
-      const gate = evaluateMashuDepotExit(tpl);
+    if (item.isDepotOrigin) {
+      const gate = evaluateDepotExit(tpl.start, tpl);
       if (gate.ok && tryConsumeFleetForSlot(tpl).ok) {
-        spawnMashuOriginFromDepot(tpl, dep, gate.trackRole, 0);
+        spawnOriginFromDepot(tpl.start, tpl, dep, gate.trackRole, 0);
       } else {
         game.pendingDepartures.push({
           tpl,
@@ -2815,11 +2966,13 @@ function spawnScheduledTrains() {
       spawnTrainWithOriginEvents(tpl, dep, 0, getOriginWaitEvents(), phase, band, diff, mode, null);
     } else {
       const isExt = isExternalOriginSlot(tpl) || game.scheduledInjections.has(tpl.slotId);
+      const hasFleet = isExt || hasAvailableFleetForSlot(tpl);
+      const reason = isExt ? 'external_gate' : (hasFleet ? 'stationGate' : 'turnback');
       game.pendingDepartures.push({
         tpl,
         dep,
         fleetGroup: getFleetGroup(tpl),
-        reason: isExt ? 'external_gate' : 'turnback',
+        reason,
         queuedAtMin: game.simMin,
       });
     }
@@ -2832,16 +2985,16 @@ function spawnScheduledTrains() {
     // 後続便の発車時刻を10分以上過ぎた未発車待機便は車両繰り運休（ウヤ）整理
     if (isSlotSupersededNow(w.tpl, w.dep)) {
       game.pendingDepartures.splice(i, 1);
-      const reasonText = (w.reason === 'external_gate' || w.reason === 'depot_gate') ? '運行支障のため運休' : '車両繰りのため運休';
+      const reasonText = (w.reason === 'external_gate' || w.reason === 'depot_gate' || w.reason === 'stationGate') ? '運行支障のため運休' : '車両繰りのため運休';
       cancelScheduledSlot(w.tpl, reasonText);
       continue;
     }
 
-    if (shouldOriginUseMashuDepot(w.tpl)) {
-      const gate = evaluateMashuDepotExit(w.tpl);
+    if (shouldOriginUseDepot(w.tpl)) {
+      const gate = evaluateDepotExit(w.tpl.start, w.tpl);
       if (gate.ok && tryConsumeFleetForSlot(w.tpl).ok) {
         game.pendingDepartures.splice(i, 1);
-        spawnMashuOriginFromDepot(w.tpl, w.dep, gate.trackRole, 0);
+        spawnOriginFromDepot(w.tpl.start, w.tpl, w.dep, gate.trackRole, 0);
         continue;
       }
       w.reason = (!gate.ok && hasAvailableFleetForSlot(w.tpl)) ? 'depot_gate' : 'turnback';
@@ -2850,6 +3003,8 @@ function spawnScheduledTrains() {
       const initDelay = Math.max(0, game.simMin - w.dep);
       spawnTrainWithOriginEvents(w.tpl, w.dep, initDelay, getOriginWaitEvents(), phase, band, diff, mode, w.reason);
       continue;
+    } else if (w.reason === 'turnback' && hasAvailableFleetForSlot(w.tpl)) {
+      w.reason = 'stationGate';
     }
 
     // 充当可能な到着見込み列車が完全に途絶えた場合（打ち切り・運休連鎖など）の自動運休セーフティネット
@@ -2861,7 +3016,7 @@ function spawnScheduledTrains() {
         continue;
       }
     }
-    if ((w.reason === 'external_gate' || w.reason === 'depot_gate') && phase.isFinalPhase && game.simMin >= Math.max(phase.endMin, w.dep + 35.0)) {
+    if ((w.reason === 'external_gate' || w.reason === 'depot_gate' || w.reason === 'stationGate') && phase.isFinalPhase && game.simMin >= Math.max(phase.endMin, w.dep + 35.0)) {
       game.pendingDepartures.splice(i, 1);
       cancelScheduledSlot(w.tpl, '運行支障のため運休');
       continue;
@@ -2899,6 +3054,7 @@ function scheduleTrainStopEvent(ev, dur, triggerRate = 1.0) {
   const allowedLines = Array.isArray(ev.lineIds) ? new Set(ev.lineIds) : null;
   const cands = game.trains.filter(t => {
     if (t.finished || t.pendingSpecial || t.state === 'incident') return false;
+    if (t.pendingSectionOpInline) return false;
     if (t.freightHaltHeld || t.freightStowTargetStId) return false;
     const tt = getTrainType(getActiveTypeId(t));
     if (ev.requirePassenger !== false && !tt.canCarryPassengers) return false;
@@ -3008,9 +3164,14 @@ const DISRUPTION_GROUPS_LIST = Object.values(DISRUPTION_GROUPS);
 
 function triggerDisruptionEvent(ev, band, preCandidates = null) {
   const mode = getGameModeConfig();
+  const diffExCfg = (DIFFICULTIES[game.difficulty] && DIFFICULTIES[game.difficulty].exMode) || null;
+  const exTargetGrp = (diffExCfg && diffExCfg.targetGroupId) || 'major';
   let pick = null;
   if (ev.targetScope === 'station') {
-    const stations = preCandidates || getLiveCandidatesForDisruption(ev);
+    let stations = preCandidates || getLiveCandidatesForDisruption(ev);
+    if (game.isCursedEx && ev.disruptionGroup === exTargetGrp) {
+      stations = stations.filter(stId => !game.disruptions.some(d => d.kind === 'station' && d.stationId === stId));
+    }
     if (stations.length === 0) return false;
     const stId = stations[Math.floor(Math.random() * stations.length)];
     const st = getStation(stId);
@@ -3025,7 +3186,10 @@ function triggerDisruptionEvent(ev, band, preCandidates = null) {
       segKeys: null,
     };
   } else if (ev.targetScope === 'segment') {
-    const segs = preCandidates || getLiveCandidatesForDisruption(ev);
+    let segs = preCandidates || getLiveCandidatesForDisruption(ev);
+    if (game.isCursedEx && ev.disruptionGroup === exTargetGrp) {
+      segs = segs.filter(seg => !game.disruptions.some(d => d.segKey === seg.segKey || (d.segKeys && d.segKeys.has(seg.segKey))));
+    }
     if (segs.length === 0) return false;
     const seg = segs[Math.floor(Math.random() * segs.length)];
     pick = {
@@ -3039,7 +3203,13 @@ function triggerDisruptionEvent(ev, band, preCandidates = null) {
       segKeys: new Set([seg.segKey]),
     };
   } else if (ev.targetScope === 'multi_segment') {
-    const ranges = preCandidates || getLiveCandidatesForDisruption(ev);
+    let ranges = preCandidates || getLiveCandidatesForDisruption(ev);
+    if (game.isCursedEx && ev.disruptionGroup === exTargetGrp) {
+      ranges = ranges.filter(r => !game.disruptions.some(d =>
+        (d.kind === 'multi_segment' && d.fromSt === r.fromSt && d.toSt === r.toSt) ||
+        (d.segKeys && r.segKeys && r.segKeys.some(k => d.segKeys.has(k)))
+      ));
+    }
     if (ranges.length === 0) return false;
     const r = ranges[Math.floor(Math.random() * ranges.length)];
     pick = {
@@ -3055,10 +3225,11 @@ function triggerDisruptionEvent(ev, band, preCandidates = null) {
   }
   if (!pick) return false;
 
+  const exRainEvId = (diffExCfg && diffExCfg.rainEventId) || null;
   const [dLo, dHi] = pickPhaseRange(ev.durationMin, band.rush, [11, 19]);
   const durScale = getEventModeDurationScale(ev, mode);
-  const freightMajorDurScale = (game.freightEnabled && !game.isCursedEx && ev.disruptionGroup === 'major') ? 0.85 : 1.0;
-  const exRainDurScale = (game.isCursedEx && ev.id === 'heavy_rain_slow') ? 1.3 : 1.0;
+  const freightMajorDurScale = (game.freightEnabled && !game.isCursedEx && ev.disruptionGroup === exTargetGrp) ? 0.85 : 1.0;
+  const exRainDurScale = (game.isCursedEx && exRainEvId && ev.id === exRainEvId) ? ((diffExCfg && diffExCfg.rainDurScale) || 1.3) : 1.0;
   const dur = Math.max(1, Math.round(randomIntRange(dLo, dHi) * durScale * freightMajorDurScale * exRainDurScale));
   const extendMin = Math.max(1, Math.round((ev.extendMin || 6) * resolveScaleSpec(mode.extendScale) * freightMajorDurScale));
 
@@ -3082,8 +3253,8 @@ function triggerDisruptionEvent(ev, band, preCandidates = null) {
 
   // 予告フェーズあり（例: 大雨徐行の30分前予告＋50%空振り）
   if (ev.warningLeadMin && ev.warningLeadMin > 0) {
-    const trigChance = (game.isCursedEx && ev.id === 'heavy_rain_slow')
-      ? 0.65 // 内部フラグ時は空振り率35%（通常は50%）
+    const trigChance = (game.isCursedEx && exRainEvId && ev.id === exRainEvId)
+      ? ((diffExCfg && diffExCfg.rainTriggerChance) || 0.65)
       : (ev.warningTriggerChance !== undefined ? ev.warningTriggerChance : 1.0);
     const dis = {
       eventId: ev.id,
@@ -3178,14 +3349,16 @@ function updateEvents() {
       for (const d of game.disruptions) {
         if (d.groupId === grp.id) activeInGroup++;
       }
-      const maxActiveGrp = (game.isCursedEx && grp.id === 'major') ? 2 : (grp.maxActive || 1);
+      const diffExCfg = (DIFFICULTIES[game.difficulty] && DIFFICULTIES[game.difficulty].exMode) || null;
+      const exTargetGrp = (diffExCfg && diffExCfg.targetGroupId) || 'major';
+      const maxActiveGrp = (game.isCursedEx && grp.id === exTargetGrp) ? ((diffExCfg && diffExCfg.maxActiveGroup) || 2) : (grp.maxActive || 1);
       if (activeInGroup >= maxActiveGrp) continue;
 
-      const grpCd = (game.isCursedEx && grp.id === 'major')
-        ? { normal: [55, 95], rush: grp.cooldownMin.rush }
+      const grpCd = (game.isCursedEx && grp.id === exTargetGrp)
+        ? { normal: (diffExCfg && diffExCfg.groupCooldownNormal) || [55, 95], rush: grp.cooldownMin.rush }
         : grp.cooldownMin;
       const [cdLo, cdHi] = pickPhaseRange(grpCd, band.rush, [75, 105]);
-      const freightMajorCdScale = (game.freightEnabled && !game.isCursedEx && grp.id === 'major') ? 1.15 : 1.0;
+      const freightMajorCdScale = (game.freightEnabled && !game.isCursedEx && grp.id === exTargetGrp) ? 1.15 : 1.0;
       game.eventTimers[timerKey] = game.simMin + randomRange(cdLo, cdHi) * resolveScaleSpec(mode.cooldownScale) * freightMajorCdScale;
 
       const rate = diff[grp.rateKey || 'incidentRate'] !== undefined ? diff[grp.rateKey || 'incidentRate'] : diff.incidentRate;
@@ -3240,11 +3413,14 @@ function updateEvents() {
           recordReplayEvent('disruption', `${formatDisruptionLocation(d)} ${d.label}開始`, 'warn', d.fromSt);
           playSe('alert', 'start');
         } else {
-          if (game.stats) {
-            game.stats.rainWarningMissCount = (game.stats.rainWarningMissCount || 0) + 1;
+          const evDef = (typeof getAccidentEvent === 'function') ? getAccidentEvent(d.eventId) : null;
+          const missStatKey = (evDef && evDef.warningMissStatKey) || 'rainWarningMissCount';
+          const missMsg = (evDef && evDef.warningMissMsg) || '規制見送り';
+          if (game.stats && missStatKey) {
+            game.stats[missStatKey] = (game.stats[missStatKey] || 0) + 1;
           }
-          pushRadio(`${formatDisruptionLocation(d)} 雨量低下・規制見送り`, 'ok');
-          recordReplayEvent('disruption', `${formatDisruptionLocation(d)} 雨量低下・規制見送り`, 'ok', d.fromSt);
+          pushRadio(`${formatDisruptionLocation(d)} ${missMsg}`, 'ok');
+          recordReplayEvent('disruption', `${formatDisruptionLocation(d)} ${missMsg}`, 'ok', d.fromSt);
           game.disruptions.splice(i, 1);
         }
       }
@@ -3274,12 +3450,34 @@ function updateEvents() {
   }
 }
 
-function isStationDisrupted(stId, typeIdOrTrain = null) {
-  let trackGroup = null;
-  if (typeIdOrTrain) {
-    const tid = typeof typeIdOrTrain === 'string' ? typeIdOrTrain : getActiveTypeId(typeIdOrTrain);
-    trackGroup = getTrainType(tid).trackGroup;
+function resolveDisruptionTrackGroup(typeIdOrTrain) {
+  if (!typeIdOrTrain) return null;
+  if (typeof typeIdOrTrain === 'string') {
+    return getTrainType(typeIdOrTrain).trackGroup;
   }
+  return typeof getEffectiveQuadTrackGroup === 'function'
+    ? getEffectiveQuadTrackGroup(typeIdOrTrain)
+    : getTrainType(getActiveTypeId(typeIdOrTrain)).trackGroup;
+}
+
+function isStationItselfDisrupted(stId, typeIdOrTrain = null) {
+  const trackGroup = resolveDisruptionTrackGroup(typeIdOrTrain);
+  return game.disruptions.some(d => {
+    if (d.status === 'warning') return false;
+    if (d.effect && d.effect.mode === 'slow') return false;
+    if (trackGroup && d.effect && Array.isArray(d.effect.trackGroups) && !d.effect.trackGroups.includes(trackGroup)) {
+      return false;
+    }
+    if (d.kind === 'station') return d.stationId === stId;
+    if (d.kind === 'multi_segment' && Array.isArray(d.stationIds) && d.stationIds.includes(stId)) {
+      return d.fromSt !== stId && d.toSt !== stId;
+    }
+    return false;
+  });
+}
+
+function isStationDisrupted(stId, typeIdOrTrain = null) {
+  const trackGroup = resolveDisruptionTrackGroup(typeIdOrTrain);
   return game.disruptions.some(d => {
     if (d.status === 'warning') return false;
     if (d.effect && d.effect.mode === 'slow') return false;
@@ -3306,8 +3504,9 @@ function doesDisruptionAffectTrain(d, t) {
     if (leg && leg.fromSt === d.stationId && t.legProg <= 0.05) return true;
   } else if (d.kind === 'segment') {
     if (leg && (leg.key === d.segKey || (leg.sharedSegmentKey && leg.sharedSegmentKey === d.segKey))) return true;
-    if (leg && ((t.dir === 'down' && leg.toSt === d.fromSt && t.legProg >= 0.88) ||
-                (t.dir === 'up' && leg.toSt === d.toSt && t.legProg >= 0.88))) {
+    if (leg && leg.trackType !== 'single' &&
+        ((t.dir === 'down' && leg.toSt === d.fromSt && t.legProg >= 0.88) ||
+         (t.dir === 'up' && leg.toSt === d.toSt && t.legProg >= 0.88))) {
       return true;
     }
   } else if (d.kind === 'multi_segment' && d.segKeys) {
@@ -3384,10 +3583,20 @@ function syncMainlineHaltState() {
   return mainlineHaltNow;
 }
 
+function isFreightHaltLine(lineId) {
+  const line = lineId && LINES ? LINES[lineId] : null;
+  return !!(line && line.freightHaltEnabled);
+}
+
+function isQuadLine(lineId) {
+  const line = lineId && LINES ? LINES[lineId] : null;
+  return !!(line && line.hasQuadSection);
+}
+
 function hasActiveMainlineHalt() {
   if (!game || !Array.isArray(game.disruptions)) return false;
   return game.disruptions.some(d =>
-    d && d.status === 'active' && d.lineId === 'main' &&
+    d && d.status === 'active' && isFreightHaltLine(d.lineId) &&
     (!d.effect || d.effect.mode === 'halt')
   );
 }
@@ -3410,11 +3619,11 @@ function hasActiveMainlineHaltForTrain(t) {
   if (!game || !Array.isArray(game.disruptions)) return false;
   if (!t) return hasActiveMainlineHalt();
   const phys = typeof getTrainPhysicalContinuum === 'function' ? getTrainPhysicalContinuum(t) : null;
-  const tPos = (phys && phys.lineId === 'main')
+  const tPos = (phys && isFreightHaltLine(phys.lineId))
     ? phys.contMin
     : (t.currentStationId && typeof NETWORK !== 'undefined' ? NETWORK.getLinePositionMin(t.currentStationId) : null);
   return game.disruptions.some(d => {
-    if (!d || d.status !== 'active' || d.lineId !== 'main' || (d.effect && d.effect.mode !== 'halt')) return false;
+    if (!d || d.status !== 'active' || !isFreightHaltLine(d.lineId) || (d.effect && d.effect.mode !== 'halt')) return false;
     if (typeof tPos !== 'number' || isNaN(tPos)) return true;
     const range = getActiveMainlineHaltRange(d);
     if (!range) return true;
@@ -3557,21 +3766,36 @@ function isQuadRerouteEligibleType(typeId) {
   return typeId === 'rapid' || typeId === 'express';
 }
 
+function getQuadApproachZones(dir = null) {
+  if (typeof QUAD_CROSSOVERS === 'undefined' || !Array.isArray(QUAD_CROSSOVERS)) return [];
+  return QUAD_CROSSOVERS.filter(co => co && co.approachZone && (!dir || co.dir === dir));
+}
+
+function getThroughCrossoverForDir(dir) {
+  if (typeof QUAD_CROSSOVERS === 'undefined' || !Array.isArray(QUAD_CROSSOVERS)) return null;
+  const match = QUAD_CROSSOVERS.find(co => co && co.isThroughCrossover && co.dir === dir);
+  if (!match) return null;
+  return (typeof BOARD_GEOM !== 'undefined' && BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers[match.id]) || match;
+}
+
 function isTrainInQuadJudgmentZone(t) {
   if (!t || t.finished) return false;
   if (isTrainAtStation(t)) return isQuadSectionStation(t.currentStationId);
   const leg = getCurrentLeg(t);
   if (!leg) return false;
   if (leg.trackType === 'quad') return true;
-  if (t.dir === 'up' && leg.fromSt === 'bato' && leg.toSt === 'kurie' && t.legProg >= 0.25) {
-    return true;
+  for (const co of getQuadApproachZones(t.dir)) {
+    const az = co.approachZone;
+    if (leg.fromSt === az.fromSt && leg.toSt === az.toSt && t.legProg >= az.minProg) {
+      return true;
+    }
   }
   return false;
 }
 
 function getBaseQuadTrackGroupAtCont(t, contMin, fallbackGroup) {
   if (t && t.quadTrackGroupOverride) return t.quadTrackGroupOverride;
-  const approachCoId = t ? getTurnbackApproachCrossoverId(t, t.end) : null;
+  const approachCoId = (t && fallbackGroup !== 'local') ? getTurnbackApproachCrossoverId(t, t.end) : null;
   if (approachCoId) {
     const co = typeof BOARD_GEOM !== 'undefined' && BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers[approachCoId];
     if (co && typeof contMin === 'number') {
@@ -3590,8 +3814,8 @@ function getBaseQuadTrackGroupAtCont(t, contMin, fallbackGroup) {
   }
   if (t && t.isThroughService) {
     if (t.dir === 'down') return 'express';
-    const co = typeof BOARD_GEOM !== 'undefined' && BOARD_GEOM.quadCrossovers && BOARD_GEOM.quadCrossovers.up_div_kurie_w;
-    if (co && typeof contMin === 'number') {
+    const co = getThroughCrossoverForDir(t.dir);
+    if (co && typeof contMin === 'number' && typeof co.startMin === 'number') {
       const midMin = (co.startMin + co.endMin) / 2;
       return contMin > midMin ? 'express' : 'local';
     }
@@ -3616,13 +3840,19 @@ function getEffectiveQuadTrackGroup(t, leg = null, physPos = null) {
   const activeLeg = leg || getCurrentLeg(t);
   const tt = getTrainType(getActiveTypeId(t, activeLeg));
   const pos = physPos || getTrainPhysicalContinuum(t);
-  if (!pos || pos.lineId !== 'main') return tt.trackGroup;
+  if (!pos || !isQuadLine(pos.lineId)) return tt.trackGroup;
   const baseGroup = getBaseQuadTrackGroupAtCont(t, pos.contMin, tt.trackGroup);
   const rr = t && t.quadReroute;
   if (!rr || rr.dir !== t.dir || baseGroup === 'local') return baseGroup;
 
-  if (rr.divId === 'up_div_kurie_e' && activeLeg && activeLeg.fromSt === 'bato' && activeLeg.toSt === 'kurie' && t.legProg >= 0.25) {
-    return 'local';
+  if (rr.divId && activeLeg) {
+    const divCo = getQuadApproachZones(rr.dir).find(c => c.id === rr.divId);
+    if (divCo) {
+      const az = divCo.approachZone;
+      if (activeLeg.fromSt === az.fromSt && activeLeg.toSt === az.toSt && t.legProg >= az.minProg) {
+        return 'local';
+      }
+    }
   }
   return getEffectiveQuadTrackGroupAtCont(t, pos.contMin, baseGroup);
 }
@@ -3638,21 +3868,21 @@ function hasQuadDetourDisruption(divStartMin, mrgEndMin) {
     }
     if (d.kind === 'station' && d.stationId) {
       const st = getStation(d.stationId);
-      if (st && st.lineId === 'main') {
+      if (st && isQuadLine(st.lineId)) {
         const c = NETWORK.getLinePositionMin(d.stationId);
         if (c >= lo - 1e-6 && c <= hi + 1e-6) return true;
       }
     } else if (d.kind === 'segment' && d.fromSt && d.toSt) {
       const s1 = getStation(d.fromSt);
       const s2 = getStation(d.toSt);
-      if (s1 && s2 && s1.lineId === 'main' && s2.lineId === 'main') {
+      if (s1 && s2 && isQuadLine(s1.lineId) && isQuadLine(s2.lineId)) {
         const c1 = NETWORK.getLinePositionMin(d.fromSt);
         const c2 = NETWORK.getLinePositionMin(d.toSt);
         if (Math.max(c1, c2) >= lo - 1e-6 && Math.min(c1, c2) <= hi + 1e-6) return true;
       }
     } else if (d.kind === 'multi_segment' && Array.isArray(d.stationIds) && d.stationIds.length > 0) {
       const cs = d.stationIds
-        .filter(id => getStation(id)?.lineId === 'main')
+        .filter(id => isQuadLine(getStation(id)?.lineId))
         .map(id => NETWORK.getLinePositionMin(id));
       if (cs.length > 0) {
         if (Math.max(...cs) >= lo - 1e-6 && Math.min(...cs) <= hi + 1e-6) return true;
@@ -3670,7 +3900,7 @@ function findQuadReroutePlan(follower) {
   if (!isTrainInQuadJudgmentZone(follower)) return null;
 
   const fPos = getTrainPhysicalContinuum(follower);
-  if (!fPos || fPos.lineId !== 'main') return null;
+  if (!fPos || !isQuadLine(fPos.lineId)) return null;
   const dir = follower.dir;
   const fCont = fPos.contMin;
 
@@ -3682,13 +3912,13 @@ function findQuadReroutePlan(follower) {
   const disabledLeaders = [];
   for (const o of game.trains) {
     if (o.finished || o.id === follower.id || o.dir !== dir) continue;
-    if (!isQuadRerouteEligibleType(o.typeId) || o.state !== 'incident') continue;
+    if (o.state !== 'incident') continue;
     const oLeg = getCurrentLeg(o);
     const oOnQuad = (isTrainAtStation(o) && isQuadSectionStation(o.currentStationId)) ||
       (oLeg && oLeg.trackType === 'quad');
     if (!oOnQuad) continue;
     const oPos = getTrainPhysicalContinuum(o);
-    if (!oPos || oPos.lineId !== 'main') continue;
+    if (!oPos || !isQuadLine(oPos.lineId)) continue;
     if (getEffectiveQuadTrackGroup(o, oLeg, oPos) !== 'express') continue;
     const isAhead = dir === 'down' ? (oPos.contMin > fCont + 0.05) : (oPos.contMin < fCont - 0.05);
     if (!isAhead) continue;
@@ -3708,14 +3938,25 @@ function findQuadReroutePlan(follower) {
   if (diverges.length === 0 || merges.length === 0) return null;
 
   const fLeg = getCurrentLeg(follower);
+  const approachZones = getQuadApproachZones(dir);
   for (const leaderInfo of disabledLeaders) {
     const leader = leaderInfo.train;
     if (follower.askedReroute && follower.askedReroute[leader.id]) continue;
     const lCont = leaderInfo.contMin;
 
-    // 栗江手前（bato->kurie 前半）では栗江駅自体が支障している時のみ接近信号で判定許可
-    if (!isTrainAtStation(follower) && fLeg && fLeg.fromSt === 'bato' && fLeg.toSt === 'kurie' && follower.legProg < 0.5) {
-      if (leaderInfo.stId !== 'kurie') continue;
+    // 複々線手前区間前半では境界駅自体が支障している時のみ接近信号で判定許可
+    if (!isTrainAtStation(follower) && fLeg) {
+      let blockedByApproachZone = false;
+      for (const co of approachZones) {
+        const az = co.approachZone;
+        if (fLeg.fromSt === az.fromSt && fLeg.toSt === az.toSt && follower.legProg < az.maxPlanProg) {
+          if (leaderInfo.stId !== az.leaderStId) {
+            blockedByApproachZone = true;
+            break;
+          }
+        }
+      }
+      if (blockedByApproachZone) continue;
     }
 
     const validDivs = diverges.filter(d => (
@@ -3736,7 +3977,7 @@ function findQuadReroutePlan(follower) {
         if (o.finished || o.id === follower.id || o.id === leader.id || o.dir !== dir) return false;
         if (o.state === 'pocket' || o.state === 'toDepot') return false;
         const oPos = getTrainPhysicalContinuum(o);
-        if (!oPos || oPos.lineId !== 'main') return false;
+        if (!oPos || !isQuadLine(oPos.lineId)) return false;
         if (getEffectiveQuadTrackGroup(o, getCurrentLeg(o), oPos) !== 'express') return false;
         const inSpan = dir === 'down'
           ? (oPos.contMin > fCont && oPos.contMin <= div.endMin)
@@ -3752,7 +3993,7 @@ function findQuadReroutePlan(follower) {
           if (o.finished || o.id === follower.id || o.dir !== dir) return false;
           if (o.state !== 'incident') return false;
           const oPos = getTrainPhysicalContinuum(o);
-          if (!oPos || oPos.lineId !== 'main') return false;
+          if (!oPos || !isQuadLine(oPos.lineId)) return false;
           if (getEffectiveQuadTrackGroup(o, getCurrentLeg(o), oPos) !== 'local') return false;
           return dir === 'down'
             ? (oPos.contMin >= div.startMin && oPos.contMin <= mrg.endMin)
@@ -3822,8 +4063,11 @@ function isTrainOnDifferentTrack(t, o, tDepPos, oPhysPos) {
       ? (tDepPos.contMin >= rr.divStartMin - 2.0 && tDepPos.contMin <= rr.mrgStartMin)
       : (tDepPos.contMin <= rr.divStartMin + 2.0 && tDepPos.contMin >= rr.mrgStartMin);
     if (oPastDiv && tApproachingDiv) {
-      const oPastQuadEastEnd = rr.dir === 'up' && oLeg && oLeg.fromSt === 'bato' && oLeg.toSt === 'kurie' && o.legProg < 0.87;
-      if (!oPastQuadEastEnd) return true;
+      const oPastQuadEnd = getQuadApproachZones(rr.dir).some(co => {
+        const az = co.approachZone;
+        return oLeg && oLeg.fromSt === az.fromSt && oLeg.toSt === az.toSt && o.legProg < az.sepProg;
+      });
+      if (!oPastQuadEnd) return true;
     }
   }
 
@@ -3870,8 +4114,9 @@ function isTrainOnDifferentTrack(t, o, tDepPos, oPhysPos) {
     if (!stId) continue;
     const st = getStation(stId);
     if (!st || !st.layout || st.layout.kind !== 'double') continue;
+    const hasCenterSiding = !!st.layout.centerSiding;
     const dirTracks = st.layout.tracks && st.layout.tracks[t.dir];
-    if (!dirTracks || dirTracks.length < 2) continue;
+    if (!hasCenterSiding && (!dirTracks || dirTracks.length < 2)) continue;
 
     const clearFrac = st.layout.turnoutClearFrac || 0.14;
     const oProx = getProximityToStation(o, stId);
@@ -3901,8 +4146,8 @@ function isTrainOnDifferentTrack(t, o, tDepPos, oPhysPos) {
       continue;
     }
 
-    // 通常の待避駅（2面3線等・貨物待避線含む）: どちらかが待避線に確実に入っている場合のみ別線
-    if ((hasStationSiding(stId, t.dir, t) || hasStationSiding(stId, o.dir, o)) && oProx <= clearFrac) {
+    // 通常の待避駅（2面3線等・貨物待避線・中線折返し含む）: どちらかが待避線に確実に入っている場合のみ別線
+    if ((hasCenterSiding || hasStationSiding(stId, t.dir, t) || hasStationSiding(stId, o.dir, o)) && oProx <= clearFrac) {
       const oTrack = getStationAssignedTrack(o, stId);
       const tTrack = getStationAssignedTrack(t, stId);
       const oInSiding = (oTrack === 'siding' || oTrack === 'freight_siding');
@@ -3912,7 +4157,8 @@ function isTrainOnDifferentTrack(t, o, tDepPos, oPhysPos) {
         if (!oDeparting && oInSiding) {
           const tPri = getEffectiveTrainPriority(t, getActiveTypeId(t, tLeg));
           const oPri = getEffectiveTrainPriority(o, getActiveTypeId(o, oLeg));
-          if (tPri > oPri || (o.scheduledSidings && o.scheduledSidings[stId]) || o.freightHaltHeld || o.freightHaltReleasedStId === stId || o.isPassing || oTrack === 'freight_siding') {
+          if ((hasCenterSiding && oTrack === 'siding' && tTrack !== 'siding') ||
+              tPri > oPri || (o.scheduledSidings && o.scheduledSidings[stId]) || o.freightHaltHeld || o.freightHaltReleasedStId === stId || o.isPassing || oTrack === 'freight_siding') {
             return true;
           }
         }
@@ -3978,16 +4224,45 @@ function findConnectionEntryAtStation(t, stId) {
   return t.connections.find(c => c.waitStation === stId) || null;
 }
 
+function isSameTrackFeederBlockedBehind(waitTrain, feederTrain, hubStId, feederStId) {
+  if (!waitTrain || !feederTrain || feederTrain.isDelayedEntry) return false;
+  if (!hubStId || hubStId !== feederStId) return false;
+  if (feederTrain.dir !== waitTrain.dir) return false;
+  if (feederTrain.visitedStations && feederTrain.visitedStations.has(hubStId)) return false;
+
+  if (isDynamicTrackStation(hubStId, waitTrain.dir)) {
+    return !!(feederTrain.decidedTrack && feederTrain.decidedTrack[hubStId] &&
+      getStationAssignedTrack(feederTrain, hubStId) === getStationAssignedTrack(waitTrain, hubStId));
+  }
+
+  const st = getStation(hubStId);
+  if (!st || !st.layout) return false;
+  if (st.layout.kind === 'quad' || st.layout.isTerminus4Track) {
+    const wPos = getTrainPhysicalContinuum(waitTrain);
+    const fPos = getTrainPhysicalContinuum(feederTrain);
+    if (!wPos || !fPos || wPos.lineId !== fPos.lineId) return false;
+    const isBehind = waitTrain.dir === 'down'
+      ? (fPos.contMin < wPos.contMin - 1e-6)
+      : (fPos.contMin > wPos.contMin + 1e-6);
+    if (!isBehind) return false;
+    const wGrp = typeof getEffectiveQuadTrackGroup === 'function'
+      ? getEffectiveQuadTrackGroup(waitTrain, null, wPos)
+      : getTrainType(getActiveTypeId(waitTrain)).trackGroup;
+    const fGrp = typeof getEffectiveQuadTrackGroup === 'function'
+      ? getEffectiveQuadTrackGroup(feederTrain, null, fPos)
+      : getTrainType(getActiveTypeId(feederTrain)).trackGroup;
+    return wGrp === fGrp;
+  }
+  return false;
+}
+
 function findActiveFeederTrain(waitTrain, conn) {
   const active = game.trains.find(o => {
     if (o.finished || o.slotId !== conn.feederSlotId) return false;
     if (o.state === 'toDepot' || o.state === 'pocket') return false;
     if (o.visitedStations.has(conn.feederStation)) return false;
-    // 同駅・同方向で同一番線競合している場合は接続待ち不可
-    if (conn.hubStation === conn.feederStation && o.dir === waitTrain.dir &&
-        isDynamicTrackStation(conn.hubStation, waitTrain.dir) &&
-        o.decidedTrack[conn.hubStation] &&
-        getStationAssignedTrack(o, conn.hubStation) === getStationAssignedTrack(waitTrain, conn.hubStation)) {
+    // 同駅・同方向で同一番線／同一線群の後方競合している場合は接続待ち不可（自己デッドロック防止）
+    if (isSameTrackFeederBlockedBehind(waitTrain, o, conn.hubStation, conn.feederStation)) {
       return false;
     }
     return true;
@@ -4059,7 +4334,7 @@ function getStationUsableCapacityForTrain(t, stId, typeId = null) {
       : 2;
   }
   if (hasStationSiding(stId, t.dir, t)) {
-    const canUseSiding = tt.trackGroup === 'local' || !!(t.sidingPlan && t.sidingPlan[stId]);
+    const canUseSiding = !!(t.sidingPlan && t.sidingPlan[stId]);
     return canUseSiding ? 2 : 1;
   }
   return 1;
@@ -4393,6 +4668,16 @@ function getJunctionWaitBay(leg) {
   return leg.waitBay;
 }
 
+function getJunctionMergeProg(leg) {
+  if (!leg || !leg.isJunction) return 0.5;
+  if (typeof BOARD_GEOM !== 'undefined' && BOARD_GEOM.junctions && BOARD_GEOM.junctions[leg.junctionId] &&
+      typeof BOARD_GEOM.junctions[leg.junctionId].uWarp === 'number') {
+    return BOARD_GEOM.junctions[leg.junctionId].uWarp;
+  }
+  if (typeof leg.warpSplitFrac === 'number') return leg.warpSplitFrac;
+  return 0.5;
+}
+
 function isJunctionWaitBayFull(leg, excludeTrainId = null) {
   const wb = getJunctionWaitBay(leg);
   if (!wb) return true;
@@ -4400,7 +4685,7 @@ function isJunctionWaitBayFull(leg, excludeTrainId = null) {
   let count = 0;
   for (const o of game.trains) {
     if (o.finished || o.id === excludeTrainId) continue;
-    if (o.state === 'junctionWait' && o.junctionWaitId === leg.junctionId) {
+    if (o.junctionWaitId === leg.junctionId) {
       count++;
       if (count >= cap) return true;
     }
@@ -4411,6 +4696,9 @@ function isJunctionWaitBayFull(leg, excludeTrainId = null) {
 function isDisruptionOnNextLeg(d, leg) {
   if (!d || !leg || d.status === 'warning') return false;
   if (d.effect && d.effect.mode === 'slow') return false;
+  if (d.kind === 'station') {
+    return !!d.stationId && d.stationId === leg.toSt;
+  }
   if (d.kind === 'segment') {
     return d.segKey === leg.key || (!!leg.sharedSegmentKey && d.segKey === leg.sharedSegmentKey);
   }
@@ -4420,10 +4708,49 @@ function isDisruptionOnNextLeg(d, leg) {
   return false;
 }
 
+function getNextLegBlockingDisruption(t, leg) {
+  if (!leg || !game || !Array.isArray(game.disruptions)) return null;
+  const grp = typeof getEffectiveQuadTrackGroup === 'function'
+    ? getEffectiveQuadTrackGroup(t)
+    : getTrainType(getActiveTypeId(t)).trackGroup;
+  for (const d of game.disruptions) {
+    if (!d || d.status === 'warning') continue;
+    if (d.effect && d.effect.mode === 'slow') continue;
+    if (d.effect && Array.isArray(d.effect.trackGroups) && !d.effect.trackGroups.includes(grp)) continue;
+    if (isDisruptionOnNextLeg(d, leg)) return d;
+  }
+  return null;
+}
+
+function getDisruptionBlockingSingleEntry(t, leg) {
+  if (!leg || leg.trackType !== 'single' || !game || !Array.isArray(game.trains)) return null;
+  const blk = NETWORK.getSingleBlockForSeg(leg.key);
+  if (!blk) return null;
+  const oppEndSt = leg.dir === 'down' ? blk.rightSt : blk.leftSt;
+  for (const o of game.trains) {
+    if (o.finished || o.id === t.id || o.state === 'pocket' || o.state === 'toDepot' || o.state === 'junctionWait') continue;
+    const insideBlk = isTrainInsideSingleBlock(o, blk);
+    const atOppEnd = o.dir === t.dir && isTrainAtStation(o) && o.currentStationId === oppEndSt;
+    if (!insideBlk && !atOppEnd) continue;
+    const oDis = getBlockingDisruptionForTrain(o);
+    if (oDis) return oDis;
+    if (o.state === 'blocked') {
+      const oNextDis = getNextLegBlockingDisruption(o, getCurrentLeg(o));
+      if (oNextDis) return oNextDis;
+    }
+  }
+  return null;
+}
+
 function isTrainInsideSingleBlock(o, blk) {
   if (!o || o.finished || o.state === 'pocket' || o.state === 'toDepot' || o.state === 'junctionWait') return false;
   const oLeg = getCurrentLeg(o);
   if (!oLeg) return false;
+  // 接続線待機位置へ前進中（合流点手前）の列車は共有単線区間を占有しない
+  if (o.junctionWaitId && oLeg.isJunction && o.junctionWaitId === oLeg.junctionId &&
+      o.legProg < getJunctionMergeProg(oLeg)) {
+    return false;
+  }
   if (!isTrainAtStation(o) && blk.segKeys.has(oLeg.key)) return true;
   if (isTrainAtStation(o) && blk.stationIds.has(o.currentStationId) &&
       o.currentStationId !== blk.leftSt && o.currentStationId !== blk.rightSt) {
@@ -4468,9 +4795,10 @@ function applyTurnbackDepartureSchedule(t, stIdExit, isCenterDirectExit) {
 
   const depT = Math.max(game.simMin, t.pocketReleaseMin);
   const stExit = getStation(stIdExit);
+  const defaultTerm = (typeof ACTIVE_SCENARIO !== 'undefined' && ACTIVE_SCENARIO && ACTIVE_SCENARIO.meta && ACTIVE_SCENARIO.meta.defaultTerminusStationId) || (STATIONS_LIST[0] ? STATIONS_LIST[0].id : '');
   const fallbackEnd = stExit && LINES[stExit.lineId]
     ? (t.dir === 'up' ? LINES[stExit.lineId].stations[0] : LINES[stExit.lineId].stations[LINES[stExit.lineId].stations.length - 1])
-    : 'rakujo';
+    : defaultTerm;
   const reliefEnd = t.pocketReleaseEnd || fallbackEnd;
   const relTpl = t.pocketReleaseTpl || null;
   if (relTpl) {
@@ -4532,7 +4860,8 @@ function applyTurnbackDepartureSchedule(t, stIdExit, isCenterDirectExit) {
   t.depMin = depT;
   t.schedArr = sched.schedArr;
   t.schedDep = sched.schedDep;
-  t.delay = 0;
+  const originSchedDep = t.pocketReleaseIsOrigin ? (t.pocketReleaseMin || depT) : depT;
+  t.delay = Math.max(0, game.simMin - originSchedDep);
   t.reportedDelay = 0;
   t.extraStop = false;
   t.pendingSpecial = null;
@@ -4548,7 +4877,7 @@ function applyTurnbackDepartureSchedule(t, stIdExit, isCenterDirectExit) {
   t.connYieldAuto = false;
   t.stationHoldForBlock = false;
   t.passWaitElapsed = 0;
-  clearManualConnState(t);
+  t.passReleasedStId = null;
   t.connections = (t.pocketReleaseIsOrigin && relTpl && Array.isArray(relTpl.connections))
     ? relTpl.connections.map(c => ({ ...c }))
     : [];
@@ -4564,7 +4893,7 @@ function applyTurnbackDepartureSchedule(t, stIdExit, isCenterDirectExit) {
   t.askedConn = {};
   t.autoConnDone = {};
   t.askedHeadwaySt = null;
-  t.askedExtraStop = false;
+  t.askedExtraStop = {};
   t.quadReroute = null;
   t.askedReroute = {};
   t.pocketStId = null;
@@ -4630,7 +4959,7 @@ function checkTimedPhaseLogs() {
       game.stats.timedPhaseTotal = (game.stats.timedPhaseTotal || 0) + 1;
       if (isBusy) game.stats.timedPhaseBusy = (game.stats.timedPhaseBusy || 0) + 1;
     }
-    if (entry.id === 'dinner_18') game.stats.dinnerBusy = isBusy;
+    if (entry.statsFlag) game.stats[entry.statsFlag] = isBusy;
     const msg = isBusy ? entry.busyMsg : entry.normalMsg;
     const level = entry.onlyCursedEx ? 'warn' : (isBusy ? 'warn' : 'ok');
     if (typeof pushRadio === 'function') pushRadio(msg, level);
@@ -4665,10 +4994,33 @@ function stepTrainPocket(t, dtMin) {
       const stIdExit = t.pocketStId;
       const oppDir = t.dir === 'down' ? 'up' : 'down';
       const nextTypeId = (t.pocketReleaseTpl && t.pocketReleaseTpl.typeId) || t.typeId;
-      const exitRole = isCenterDirectExit
+      let exitRole = isCenterDirectExit
         ? 'siding'
         : getTurnbackExitTrackRole(pocketSt, oppDir, getDefaultTrackRoleForType(nextTypeId));
-      if (!isDepot && !isCenterDirectExit && isTurnbackExitTrackOccupied(stIdExit, oppDir, exitRole, t.id)) {
+      if (isDepot) {
+        const exitEnd = t.pocketReleaseEnd || t.end;
+        const exitLegs = (t.pocketReleaseTpl && Array.isArray(t.pocketReleaseTpl.legs))
+          ? t.pocketReleaseTpl.legs
+          : NETWORK.findRouteLegs(stIdExit, exitEnd);
+        const pseudoTpl = {
+          ...(t.pocketReleaseTpl || {}),
+          dir: oppDir,
+          typeId: nextTypeId,
+          start: stIdExit,
+          end: exitEnd,
+          legs: exitLegs,
+        };
+        const gate = evaluateDepotExit(stIdExit, pseudoTpl);
+        if (!gate.ok) {
+          t.bubble = {
+            text: gate.reason === 'tracks_full' ? 'ホーム空き待ち' : '出区待ち',
+            color: '#475569',
+            untilMin: game.simMin + 1.0,
+          };
+          return;
+        }
+        exitRole = gate.trackRole || exitRole;
+      } else if (!isCenterDirectExit && isTurnbackExitTrackOccupied(stIdExit, oppDir, exitRole, t.id)) {
         t.bubble = {
           text: 'ホーム空き待ち',
           color: '#475569',
@@ -4684,7 +5036,7 @@ function stepTrainPocket(t, dtMin) {
         t.isBranchService = !!(t.pocketReleaseTpl && t.pocketReleaseTpl.isBranchService);
         t.colorOverride = null;
         t.serviceId = null;
-        t.fleetGroup = t.isBranchService ? 'branch_local' : 'local';
+        t.fleetGroup = getFleetGroup({ typeId: 'local', isBranchService: t.isBranchService, lineId: stIdExit ? (getStation(stIdExit)?.lineId || null) : null });
       }
       t.dir = oppDir;
       t.end = t.pocketReleaseEnd || t.end;
@@ -4693,6 +5045,8 @@ function stepTrainPocket(t, dtMin) {
       t.destName = t.pocketReleaseDestName || null;
       t.isLastTrain = !!(t.pocketReleaseTpl && t.pocketReleaseTpl.isLastTrain);
       if (t.pocketReleaseTrainNo) t.trainNo = t.pocketReleaseTrainNo;
+      // 折り返し後は新しい表示用列番を持てる（編成の追跡は consistId で行う）
+      t.displayTrainNo = t.pocketReleaseDisplayTrainNo || (t.pocketReleaseTpl && t.pocketReleaseTpl.displayTrainNo) || null;
       if (t.pocketReleaseIsOrigin && t.pocketReleaseSlotId) {
         t.slotId = t.pocketReleaseSlotId;
       } else {
@@ -4712,7 +5066,7 @@ function stepTrainPocket(t, dtMin) {
       }
     }
   } else if (t.pocketPhase === 'exiting') {
-    t.pocketProg += dtMin / DEPOT_EXIT_DUR_MIN;
+    t.pocketProg += dtMin / getDepotExitDurMin(t.pocketStId);
     if (t.pocketIsOriginDeparture) {
       t.delay = Math.max(0, game.simMin - (t.pocketReleaseMin || t.depMin));
     }
@@ -4797,19 +5151,25 @@ function stepTrainManualConnection(t, curStId, dtMin, phase) {
   if (target && typeof t.manualConnTargetId === 'string') {
     t.manualConnTargetId = target.id;
   }
-  const blockedSameTrack = target && !target.finished &&
+  const sameTrackDynamicBlocked = target && !target.finished &&
     hubStId === t.manualConnFeederSt && target.dir === t.dir &&
     isDynamicTrackStation(hubStId, t.dir) &&
     target.decidedTrack[hubStId] &&
     getStationAssignedTrack(target, hubStId) === getStationAssignedTrack(t, hubStId) &&
     getProximityToStation(target, hubStId) <= 0.35 && !target.visitedStations.has(hubStId);
+  const sameTrackQuadBlocked = target && !target.finished &&
+    !isDynamicTrackStation(hubStId, t.dir) &&
+    isSameTrackFeederBlockedBehind(t, target, hubStId, t.manualConnFeederSt);
+  const blockedSameTrack = !!(sameTrackDynamicBlocked || sameTrackQuadBlocked);
 
   const targetDelay = target
     ? target.delay
     : (queuedTarget ? Math.max(queuedTarget.initDelay || 0, game.simMin - queuedTarget.dep) : 0);
-  const suppressThroughDelayedModal = !!(t.isThroughService && t.isBranchService && hubStId === 'kurie');
+  const suppressThroughDelayedModal = !!(t.isThroughService && t.isBranchService && Array.isArray(CONNECTION_RULES) && CONNECTION_RULES.some(r => r && r.hubStation === hubStId && r.suppressThroughDelayedModal));
+  const connModalMinDelay = typeof getConnModalThresholdMin === 'function' ? getConnModalThresholdMin(game) : 4.5;
   const escalated = !suppressThroughDelayedModal && t.manualConnIsAuto && (target || queuedTarget) &&
-    (!target || !target.finished) && targetDelay >= 4.5 && !t.askedConn[hubStId] && canOpenDecisionNow(phase);
+    !(target && (target.visitedStations.has(t.manualConnFeederSt) || target.finished)) &&
+    (!target || !target.finished) && targetDelay >= connModalMinDelay && !t.askedConn[hubStId] && canOpenDecisionNow(phase);
   if (!target && t.manualConnFeederSlotId && game.completedSlotIds && game.completedSlotIds.has(t.manualConnFeederSlotId)) {
     t.manualConnArrivedMin = game.simMin;
     t.state = 'held';
@@ -4817,7 +5177,8 @@ function stepTrainManualConnection(t, curStId, dtMin, phase) {
     t.delay = Math.max(0, game.simMin - schedDepHub);
     return true;
   }
-  const maxWait = t.manualConnIsAuto ? 8.0 : 25.0;
+  const autoConnMaxWait = typeof getAutoConnMaxWaitMin === 'function' ? getAutoConnMaxWaitMin(game) : 8.0;
+  const maxWait = t.manualConnIsAuto ? autoConnMaxWait : 25.0;
 
   if (!escalated && (target || queuedTarget) && !blockedSameTrack && t.manualConnElapsed < maxWait) {
     const targetArrived = target ? (target.visitedStations.has(t.manualConnFeederSt) || target.finished) : false;
@@ -4834,6 +5195,13 @@ function stepTrainManualConnection(t, curStId, dtMin, phase) {
     } else if (t.manualConnIsAuto) {
       const dInt = Math.round(targetDelay);
       setTrainBubble(t, dInt >= 1 ? `接続待ち (+${dInt}分)` : '接続待ち', '#0284c7', game.simMin + 1.5);
+    } else {
+      const connTypeName = target
+        ? getTrainType(getActiveTypeId(target)).name
+        : (queuedTarget && queuedTarget.tpl ? getTrainType(queuedTarget.tpl.typeId).name : '');
+      const dInt = Math.round(targetDelay);
+      const baseLabel = connTypeName ? `${connTypeName}接続待ち` : '接続待ち';
+      setTrainBubble(t, dInt >= 1 ? `${baseLabel} (+${dInt}分)` : baseLabel, '#0284c7', game.simMin + 1.5);
     }
     t.state = 'held';
     t.manualConnElapsed += dtMin;
@@ -4841,7 +5209,22 @@ function stepTrainManualConnection(t, curStId, dtMin, phase) {
     return true;
   }
 
+  if (blockedSameTrack) {
+    const hName = getStation(hubStId)?.name || '';
+    const fTypeName = target ? getTrainType(getActiveTypeId(target)).name : '';
+    const kindStr = t.manualConnIsAuto ? '自動接続待ち' : '手動接続待ち';
+    pushRadio(`${hName} ${kindStr}解除（同一線群後方の${fTypeName}が到着できないため）`, 'warn');
+    recordReplayEvent('connection', `${hName} ${kindStr}解除（後方閉塞）`, 'warn', curStId);
+    if (t.manualConnIsAuto) t.autoConnDone[hubStId] = true;
+    else t.askedConn[hubStId] = true;
+    if (t.bubble && t.bubble.text && t.bubble.text.includes('接続待ち')) t.bubble = null;
+    flushTrainDelay(t);
+    clearManualConnState(t);
+    return false;
+  }
+
   if (t.manualConnIsAuto) t.autoConnDone[hubStId] = true;
+  if (t.bubble && t.bubble.text && t.bubble.text.includes('接続待ち')) t.bubble = null;
   flushTrainDelay(t);
   clearManualConnState(t);
   return false;
@@ -4886,6 +5269,8 @@ function handleTrainStationArrival(t, leg, activeTT, phase, band) {
   t.legIdx++;
   t.legProg = 0;
   t.currentStationId = arrStId;
+  t.junctionWaitId = null;
+  t._loggedConnWaitDisKey = null;
   t._posDirty = true;
   t.visitedStations.add(arrStId);
   t.passWaitElapsed = 0;
@@ -4925,6 +5310,7 @@ function handleTrainStationArrival(t, leg, activeTT, phase, band) {
     if (ev) {
       activateTrainIncident(t, ev, sp.dur, arrStId);
       if (nextTT.canCarryPassengers && doesTrainStopAt(nextTypeId, arrStId, t)) {
+        resetStationWaitChannel(t, arrStId, nextTypeId);
         recordStationServicePass(t.dir, arrStId);
       }
       return { finished: false, decisionOpened: false };
@@ -4943,8 +5329,6 @@ function handleTrainStationArrival(t, leg, activeTT, phase, band) {
         game.judgedKeys.add(jKey);
         t.dwellLeft = computeStationArrivalDwell(t, arrStId, nextTypeId, nextTT, false);
         t.state = 'dwelling';
-        resetStationWaitChannel(t, arrStId, nextTypeId);
-        recordStationServicePass(t.dir, arrStId);
         if (typeof openSectionOpDecision === 'function') {
           openSectionOpDecision(t, arrStId, pocketSop);
           return { finished: false, decisionOpened: true };
@@ -5010,8 +5394,6 @@ function handleTrainStationArrival(t, leg, activeTT, phase, band) {
         game.judgedKeys.add(jKey);
         t.dwellLeft = computeStationArrivalDwell(t, arrStId, nextTypeId, nextTT, false);
         t.state = 'dwelling';
-        resetStationWaitChannel(t, arrStId, nextTypeId);
-        recordStationServicePass(t.dir, arrStId);
         if (typeof openSectionOpDecision === 'function') {
           openSectionOpDecision(t, arrStId, sopCand);
           return { finished: false, decisionOpened: true };
@@ -5021,13 +5403,14 @@ function handleTrainStationArrival(t, leg, activeTT, phase, band) {
   }
 
   // 割り込み2: 快速等の臨時停車判断（extraStopBoundary 指定駅で動作）
-  if (nextTT.canExtraStop && !t.extraStop && !t.askedExtraStop && canOpenDecisionNow(phase) &&
+  if (nextTT.canExtraStop && !t.extraStop && !(t.askedExtraStop && t.askedExtraStop[arrStId]) && canOpenDecisionNow(phase) &&
       arrSt && arrSt.extraStopBoundary && arrSt.extraStopBoundary[t.dir] && arrStId !== t.end) {
     const { maxGap, worstSt } = checkPassGapAhead(t, arrStId);
     const gapThresh = Math.max(25, Math.round((band.nominalHeadwayMin || 15) * 2.33));
     if (maxGap >= gapThresh) {
-      t.askedExtraStop = true;
-      const jKey = `extrastop:${t.id}`;
+      if (!t.askedExtraStop || typeof t.askedExtraStop !== 'object') t.askedExtraStop = {};
+      t.askedExtraStop[arrStId] = true;
+      const jKey = `extrastop:${arrStId}:${t.id}`;
       if (!game.judgedKeys.has(jKey)) {
         game.judgedKeys.add(jKey);
         t.dwellLeft = computeStationArrivalDwell(t, arrStId, nextTypeId, nextTT, false);
@@ -5117,89 +5500,73 @@ function handleTrainStationArrival(t, leg, activeTT, phase, band) {
 
 function updateDetourExpress() {
   if (!game || game.mode !== 'continuous' || game.difficulty === 'peaceful') return;
-  if (typeof DETOUR_EXPRESS_CONFIG === 'undefined' || typeof buildDetourExpressSlotsForSet !== 'function') return;
+  if (typeof DETOUR_EXPRESS_CONFIG === 'undefined' || !DETOUR_EXPRESS_CONFIG || typeof buildDetourExpressSlotsForSet !== 'function') return;
+  const cfg = DETOUR_EXPRESS_CONFIG;
+  const maxSets = cfg.maxSets || 0;
+  if (maxSets <= 0) return;
   if (!game.detourExpress) {
-    game.detourExpress = { decided: [false, false, false], active: false, setsConfirmed: 0, endedLogged: false, slots: [] };
+    game.detourExpress = { decided: Array(maxSets).fill(false), active: false, setsConfirmed: 0, endedLogged: false, slots: [] };
   }
   const d = game.detourExpress;
   const t = game.simMin;
+  const msgs = cfg.radioMessages || {};
+  const msgStart = msgs.start || '他線が強風による運転見合わせとなったため、特急が迂回運行します。';
+  const msgExtend = msgs.extend || '他線の運転見合わせが続いているため、特急が引き続き迂回運行します。';
+  const msgStop = msgs.stopEarly || '他線の強風が弱まったため、迂回運行は順次終了します。';
+  const msgEnded = msgs.ended || '他線の強風が弱まったため、迂回運行は順次終了します。';
 
-  // 12:30 初回判定（外れた場合は何も表示しない）
-  if (!d.decided[0] && t >= DETOUR_EXPRESS_CONFIG.decisionTimes[0]) {
-    d.decided[0] = true;
-    const prob = DETOUR_EXPRESS_CONFIG.startProbs[game.difficulty] || 0;
-    if (Math.random() < prob) {
-      d.active = true;
-      d.setsConfirmed = 1;
-      const newSlots = buildDetourExpressSlotsForSet(0);
-      game.timetable.push(...newSlots);
-      rebuildTimetableRuntimeIndexes();
-      d.slots.push(...newSlots);
-      game.stats.detourExpressCount = (game.stats.detourExpressCount || 0) + newSlots.length;
-      if (typeof pocketTimetableCache !== 'undefined' && pocketTimetableCache) pocketTimetableCache.clear();
-      pushRadio('他線が強風による運転見合わせとなったため、特急が迂回運行します。', 'warn');
-      recordReplayEvent('external_delay', '強風による迂回特急の運行開始（13:00〜）', 'warn', null);
-    }
-  }
-
-  // 13:30 継続判定（2セット目：14:00〜15:00）
-  if (!d.decided[1] && t >= DETOUR_EXPRESS_CONFIG.decisionTimes[1]) {
-    d.decided[1] = true;
-    if (d.active && d.setsConfirmed === 1) {
-      const prob = DETOUR_EXPRESS_CONFIG.continueProbs[game.difficulty] || 0;
+  // 初回・継続判定を maxSets 分ループで汎用処理
+  for (let i = 0; i < maxSets; i++) {
+    const decisionTime = Array.isArray(cfg.decisionTimes) ? cfg.decisionTimes[i] : undefined;
+    if (decisionTime === undefined || d.decided[i] || t < decisionTime) continue;
+    d.decided[i] = true;
+    if (i === 0) {
+      const prob = (cfg.startProbs && cfg.startProbs[game.difficulty]) || 0;
       if (Math.random() < prob) {
-        d.setsConfirmed = 2;
-        const newSlots = buildDetourExpressSlotsForSet(1);
+        d.active = true;
+        d.setsConfirmed = 1;
+        const newSlots = buildDetourExpressSlotsForSet(0);
         game.timetable.push(...newSlots);
         rebuildTimetableRuntimeIndexes();
         d.slots.push(...newSlots);
         game.stats.detourExpressCount = (game.stats.detourExpressCount || 0) + newSlots.length;
         if (typeof pocketTimetableCache !== 'undefined' && pocketTimetableCache) pocketTimetableCache.clear();
-        pushRadio('他線の運転見合わせが続いているため、特急が引き続き迂回運行します。', 'warn');
-        recordReplayEvent('external_delay', '強風継続により迂回特急を1時間延長', 'warn', null);
-      } else {
-        d.active = false;
-        d.endedLogged = true;
-        pushRadio('他線の強風が弱まったため、迂回運行は順次終了します。', 'normal');
-        recordReplayEvent('external_delay', '強風弱まり迂回運行は順次終了', 'normal', null);
+        pushRadio(msgStart, 'warn');
+        recordReplayEvent('external_delay', `強風による迂回特急の運行開始（${cfg.startHour || 13}:00〜）`, 'warn', null);
       }
-    }
-  }
-
-  // 14:30 継続判定（3セット目：15:00〜16:00）
-  if (!d.decided[2] && t >= DETOUR_EXPRESS_CONFIG.decisionTimes[2]) {
-    d.decided[2] = true;
-    if (d.active && d.setsConfirmed === 2) {
-      const prob = DETOUR_EXPRESS_CONFIG.continueProbs[game.difficulty] || 0;
+    } else if (d.active && d.setsConfirmed === i) {
+      const prob = (cfg.continueProbs && cfg.continueProbs[game.difficulty]) || 0;
       if (Math.random() < prob) {
-        d.setsConfirmed = 3;
-        const newSlots = buildDetourExpressSlotsForSet(2);
+        d.setsConfirmed = i + 1;
+        const newSlots = buildDetourExpressSlotsForSet(i);
         game.timetable.push(...newSlots);
         rebuildTimetableRuntimeIndexes();
         d.slots.push(...newSlots);
         game.stats.detourExpressCount = (game.stats.detourExpressCount || 0) + newSlots.length;
         if (typeof pocketTimetableCache !== 'undefined' && pocketTimetableCache) pocketTimetableCache.clear();
-        pushRadio('他線の運転見合わせが続いているため、特急が引き続き迂回運行します。', 'warn');
-        recordReplayEvent('external_delay', '強風継続により迂回特急を1時間延長（最大3セット）', 'warn', null);
+        pushRadio(msgExtend, 'warn');
+        const extNote = (i + 1 === maxSets) ? `強風継続により迂回特急を1時間延長（最大${maxSets}セット）` : '強風継続により迂回特急を1時間延長';
+        recordReplayEvent('external_delay', extNote, 'warn', null);
       } else {
         d.active = false;
         d.endedLogged = true;
-        pushRadio('他線の強風が弱まったため、迂回運行は順次終了します。', 'normal');
+        pushRadio(msgStop, 'normal');
         recordReplayEvent('external_delay', '強風弱まり迂回運行は順次終了', 'normal', null);
       }
     }
   }
 
-  // 最大3セット運行された場合は最後に必ず終了ログを表示（15:30）
-  if (d.setsConfirmed === DETOUR_EXPRESS_CONFIG.maxSets && !d.endedLogged && t >= DETOUR_EXPRESS_CONFIG.endLogTime) {
+  // 最大セット運行時は終了時刻に必ず終了ログを表示
+  if (d.setsConfirmed === maxSets && !d.endedLogged && cfg.endLogTime !== undefined && t >= cfg.endLogTime) {
     d.active = false;
     d.endedLogged = true;
-    pushRadio('他線の強風が弱まったため、迂回運行は順次終了します。', 'normal');
+    pushRadio(msgEnded, 'normal');
     recordReplayEvent('external_delay', '強風弱まり迂回運行は順次終了', 'normal', null);
   }
 }
 
 function updateSim(dtMin) {
+  game._inUpdateSimStep = true;
   game.simMin += dtMin;
   game._lastStepView = null;
   game._lastStepViewSimMin = null;
@@ -5229,7 +5596,7 @@ function updateSim(dtMin) {
     }
     simStepTrainsById.set(o.id, o);
     if (o.state === 'incident') activeIncidentCount++;
-    if (o.state === 'incident' || o.state === 'blocked' || o.state === 'connWait' || o.stationHoldForBlock) {
+    if (o.state === 'incident' || o.state === 'blocked' || o.state === 'connWait' || o.stationHoldForBlock || o.freightHaltHeld) {
       stalledObstacleCount++;
     }
     if (o.manualConnHubSt) manualConnWaiterCount++;
@@ -5287,11 +5654,36 @@ function updateSim(dtMin) {
 
     // 4. 駅・区間全列車抑止トラブル ＆ 接続線待機位置の自動制御（属性駆動：leg.waitBay）
     const activeDis = getBlockingDisruptionForTrain(t);
-    if (t.state === 'junctionWait') {
-      const waitBlockedBySingle = !!(leg && leg.trackType === 'single' && isBlockedBySingleTrack(t, leg.fromSt, leg));
-      if (activeDis || waitBlockedBySingle) {
+    const wb = getJunctionWaitBay(leg);
+    const mergeProg = wb ? getJunctionMergeProg(leg) : 0.5;
+    const nextLegDis = wb ? (getNextLegBlockingDisruption(t, leg) || getDisruptionBlockingSingleEntry(t, leg)) : null;
+    const curStDis = (atSt && activeDis && activeDis.kind === 'station' && activeDis.stationId === curStId) ? activeDis : null;
+    let pendingJunctionWaitDis = null;
+
+    if (t.state !== 'junctionWait' && t.junctionWaitId && (!nextLegDis || !leg || !leg.isJunction || t.legProg >= mergeProg)) {
+      if (!nextLegDis && leg && leg.isJunction && wb && t.legProg < mergeProg &&
+          leg.trackType === 'single' && isBlockedBySingleTrack(t, leg.fromSt, leg)) {
+        if (t.legProg < wb.waitProg) {
+          const runTimeToBay = t.legRunTimes[t.legIdx] || getSegmentRunTime(leg, activeTypeId, t);
+          t.legProg = Math.min(wb.waitProg, t.legProg + (dtMin / runTimeToBay));
+          t._posDirty = true;
+        }
+        t.state = t.legProg >= wb.waitProg - 1e-9 ? 'junctionWait' : 'running';
+        if (t.legProg >= wb.waitProg - 1e-9) t.legProg = wb.waitProg;
+        t.stationHoldForBlock = false;
         t.delay = Math.max(0, game.simMin - getExpectedTimeAtCurrentPos(t));
-        setTrainBubble(t, activeDis ? '接続線待機' : '行き違い待ち', activeDis ? '#059669' : '#0284c7', game.simMin + 1.2);
+        setTrainBubble(t, '行き違い待ち', '#0284c7', game.simMin + 1.2);
+        continue;
+      }
+      t.junctionWaitId = null;
+    }
+
+    if (t.state === 'junctionWait') {
+      const waitDis = nextLegDis;
+      const waitBlockedBySingle = !!(leg && leg.trackType === 'single' && isBlockedBySingleTrack(t, leg.fromSt, leg));
+      if (waitDis || waitBlockedBySingle) {
+        t.delay = Math.max(0, game.simMin - getExpectedTimeAtCurrentPos(t));
+        setTrainBubble(t, waitDis ? '接続線待機' : '行き違い待ち', waitDis ? '#059669' : '#0284c7', game.simMin + 1.2);
         continue;
       }
       t.junctionWaitId = null;
@@ -5302,13 +5694,39 @@ function updateSim(dtMin) {
       const jToName = (leg && getStation(leg.toSt)?.name) || '';
       pushRadio(`接続線待機の${getTrainType(activeTypeId).name}・${getDestName(t)}行、${jToName}へ運転再開`, 'ok');
       if (jFromName) recordReplayEvent('disruption', `接続線待機から${jToName}へ再開`, 'ok', leg.fromSt);
-    } else if (activeDis) {
-      const wb = getJunctionWaitBay(leg);
-      if (atSt && leg && wb && t.dwellLeft <= 1e-6 && !t.manualConnTargetId &&
-          isDisruptionOnNextLeg(activeDis, leg) && !isJunctionWaitBayFull(leg, t.id)) {
+    } else if (activeDis || nextLegDis) {
+      if (atSt && leg && wb && !curStDis && nextLegDis) {
+        // 接続線待機の対象列車は、停車時分と接続待ちを凍結させずに完了させてから退避判定へ進む
+        pendingJunctionWaitDis = nextLegDis;
+      } else if (!atSt && leg && wb && nextLegDis && t.legProg > 0 && t.legProg < mergeProg &&
+          !isJunctionWaitBayFull(leg, t.id)) {
+        if (t.legProg < wb.waitProg) {
+          // 待機位置より手前：その場で停止せず、接続線待機位置まで進んで待機へ移る（容量1を即時予約）
+          const runTimeToBay = t.legRunTimes[t.legIdx] || getSegmentRunTime(leg, activeTypeId, t);
+          const nextBayProg = Math.min(wb.waitProg, t.legProg + (dtMin / runTimeToBay));
+          t.junctionWaitId = leg.junctionId;
+          t.legProg = nextBayProg;
+          t.stationHoldForBlock = false;
+          t._posDirty = true;
+          t.delay = Math.max(0, game.simMin - getExpectedTimeAtCurrentPos(t));
+          if (t.legProg >= wb.waitProg - 1e-9) {
+            t.legProg = wb.waitProg;
+            t.state = 'junctionWait';
+            if (game.stats) game.stats.junctionWaitCount = (game.stats.junctionWaitCount || 0) + 1;
+            setTrainBubble(t, '接続線待機', '#059669', game.simMin + 1.5);
+            const jFromName = getStation(leg.fromSt)?.name || leg.fromSt;
+            const jToName = getStation(leg.toSt)?.name || leg.toSt;
+            pushRadio(`${jFromName}発 ${getTrainType(activeTypeId).name}・${getDestName(t)}行、支障のため接続線（${jToName}手前）で待機`, 'warn');
+            recordReplayEvent('disruption', `${jFromName}発→${jToName} 接続線待機へ移動`, 'warn', leg.fromSt);
+          } else {
+            t.state = 'running';
+            setTrainBubble(t, '接続線待機', '#059669', game.simMin + 1.2);
+          }
+          continue;
+        }
+        // 待機位置〜合流点手前：後退させず現在位置のまま接続線待機扱い（共有単線区間は占有しない）
         t.state = 'junctionWait';
         t.junctionWaitId = leg.junctionId;
-        t.legProg = wb.waitProg;
         t.stationHoldForBlock = false;
         t._posDirty = true;
         if (game.stats) game.stats.junctionWaitCount = (game.stats.junctionWaitCount || 0) + 1;
@@ -5318,11 +5736,12 @@ function updateSim(dtMin) {
         pushRadio(`${jFromName}発 ${getTrainType(activeTypeId).name}・${getDestName(t)}行、支障のため接続線（${jToName}手前）で待機`, 'warn');
         recordReplayEvent('disruption', `${jFromName}発→${jToName} 接続線待機へ移動`, 'warn', leg.fromSt);
         continue;
+      } else if (activeDis) {
+        t.state = 'blocked';
+        t.delay = Math.max(0, game.simMin - getExpectedTimeAtCurrentPos(t));
+        setTrainBubble(t, activeDis.bubbleText || activeDis.label, '#dc2626', game.simMin + 1);
+        continue;
       }
-      t.state = 'blocked';
-      t.delay = Math.max(0, game.simMin - getExpectedTimeAtCurrentPos(t));
-      setTrainBubble(t, activeDis.bubbleText || activeDis.label, '#dc2626', game.simMin + 1);
-      continue;
     }
 
     // 4.5. 貨物列車の全線抑止収容・待機・解除制御
@@ -5349,15 +5768,18 @@ function updateSim(dtMin) {
         if (t.freightHaltHeld) {
           t.state = 'held';
           t.delay = Math.max(0, game.simMin - getExpectedTimeAtCurrentPos(t));
-          setTrainBubble(t, '貨物抑止中', '#334155', game.simMin + 1.2);
+          if (!(t.bubble && t.bubble.text === '抑止継続中' && (!t.bubble.untilMin || game.simMin < t.bubble.untilMin))) {
+            setTrainBubble(t, '貨物抑止中', '#334155', game.simMin + 1.2);
+          }
           continue;
         }
       } else if (hasActiveMainlineHaltForTrain(t)) {
         const isLateNight = game.simMin >= 23 * 60;
         if (atSt && curStId !== t.end) {
           const usableHere = getUsableSidingTrackEntry(curStId, t.dir, t);
-          const sidingFreeHere = usableHere &&
-            (!isSidingOccupiedByTrain(curStId, t.dir, usableHere.role, t.id) || (t.sidingPlan && t.sidingPlan[curStId]));
+          const alreadyOnMainAtSt = getStationAssignedTrack(t, curStId) === 'main';
+          const sidingFreeHere = usableHere && !alreadyOnMainAtSt &&
+            !isSidingOccupiedByTrain(curStId, t.dir, usableHere.role, t.id);
           if (sidingFreeHere) {
             t.sidingPlan[curStId] = true;
             t.stationTracks[curStId] = usableHere.role;
@@ -5465,7 +5887,7 @@ function updateSim(dtMin) {
             if (!game.judgedKeys.has(jKey)) {
               game.judgedKeys.add(jKey);
               openSectionOpDecision(immTrain, reCand.turnbackStId, reCand);
-              if (pendingDecision) continue;
+              if (pendingDecision || immTrain.pendingSectionOpReserve || immTrain.sectionOpHoldUntil > 0 || t.pendingSectionOpReserve || t.sectionOpHoldUntil > 0) continue;
             }
           } else {
             t.askedSectionOp = true;
@@ -5473,7 +5895,7 @@ function updateSim(dtMin) {
             if (!game.judgedKeys.has(jKey)) {
               game.judgedKeys.add(jKey);
               openSectionOpDecision(t, curStId, reCand);
-              if (pendingDecision) continue;
+              if (pendingDecision || t.pendingSectionOpReserve || t.sectionOpHoldUntil > 0) continue;
             }
           }
         }
@@ -5482,15 +5904,21 @@ function updateSim(dtMin) {
     }
 
     // 5. 停車中（dwell）
+    if (atSt && t.pendingSectionOpInline && curStId === t.pendingSectionOpInline.stId && t.dwellLeft <= 1e-6) {
+      const sop = t.pendingSectionOpInline;
+      t.pendingSectionOpInline = null;
+      applyInlineSectionOpTurnback(t, curStId, sop.depAtSt);
+      continue;
+    }
     if (t.dwellLeft > 1e-6) {
       t.dwellLeft -= dtMin;
       t.state = 'dwelling';
       if (t.dwellLeft <= 1e-6) {
         t.dwellLeft = 0;
-        if (curStId === 'konan' && t.pendingSectionOpKonan) {
-          const sop = t.pendingSectionOpKonan;
-          t.pendingSectionOpKonan = null;
-          applyKonanSectionOpTurnback(t, sop.depAtSt);
+        if (t.pendingSectionOpInline && curStId === t.pendingSectionOpInline.stId) {
+          const sop = t.pendingSectionOpInline;
+          t.pendingSectionOpInline = null;
+          applyInlineSectionOpTurnback(t, curStId, sop.depAtSt);
           continue;
         }
         if (curStId === t.end && t.pendingPocketSlot) {
@@ -5540,7 +5968,17 @@ function updateSim(dtMin) {
 
     // 5.5. 汎用接続待ち実行中（+4分まで自動・+5分以上は判断モーダル）
     if (atSt && t.manualConnTargetId && t.manualConnHubSt) {
-      if (stepTrainManualConnection(t, curStId, dtMin, phase)) continue;
+      if (stepTrainManualConnection(t, curStId, dtMin, phase)) {
+        if (pendingJunctionWaitDis) {
+          const disKey = `${pendingJunctionWaitDis.eventId}|${pendingJunctionWaitDis.kind}|${pendingJunctionWaitDis.segKey || pendingJunctionWaitDis.stationId || ''}`;
+          if (t._loggedConnWaitDisKey !== disKey) {
+            t._loggedConnWaitDisKey = disKey;
+            const jFromName = getStation(curStId)?.name || curStId;
+            pushRadio(`${jFromName} ${getTrainType(activeTypeId).name}・${getDestName(t)}行、接続待ち継続（前方支障：${pendingJunctionWaitDis.label}）`, 'warn');
+          }
+        }
+        continue;
+      }
     }
 
     // 5.8. 汎用接続待ち判定（任意駅・任意路線ペアで統一動作）
@@ -5553,8 +5991,9 @@ function updateSim(dtMin) {
           const hubName = getStation(hubStId)?.name || '';
           const schedDepHub = t.schedDep[curStId] !== undefined ? t.schedDep[curStId] : game.simMin;
 
-          const suppressThroughDelayedModal = !!(t.isThroughService && t.isBranchService && hubStId === 'kurie');
-          if (feeder.delay >= 4.5) {
+          const suppressThroughDelayedModal = !!(t.isThroughService && t.isBranchService && Array.isArray(CONNECTION_RULES) && CONNECTION_RULES.some(r => r && r.hubStation === hubStId && r.suppressThroughDelayedModal));
+          const connModalMinDelay = typeof getConnModalThresholdMin === 'function' ? getConnModalThresholdMin(game) : 4.5;
+          if (feeder.delay >= connModalMinDelay) {
             if (suppressThroughDelayedModal) {
               t.askedConn[hubStId] = true;
             } else if (!t.askedConn[hubStId] && canOpenDecisionNow(phase)) {
@@ -5593,6 +6032,29 @@ function updateSim(dtMin) {
       }
     }
 
+    // 5.9. 停車・接続待ち完了後、前方支障が継続していれば接続線待機位置へ退避（ホームを空ける）
+    if (pendingJunctionWaitDis && atSt && leg && wb && !curStDis) {
+      if (!isJunctionWaitBayFull(leg, t.id)) {
+        t.state = 'junctionWait';
+        t.junctionWaitId = leg.junctionId;
+        t.legProg = wb.waitProg;
+        t.stationHoldForBlock = false;
+        t._loggedConnWaitDisKey = null;
+        t._posDirty = true;
+        if (game.stats) game.stats.junctionWaitCount = (game.stats.junctionWaitCount || 0) + 1;
+        setTrainBubble(t, '接続線待機', '#059669', game.simMin + 1.5);
+        const jFromName = getStation(leg.fromSt)?.name || leg.fromSt;
+        const jToName = getStation(leg.toSt)?.name || leg.toSt;
+        pushRadio(`${jFromName}発 ${getTrainType(activeTypeId).name}・${getDestName(t)}行、支障のため接続線（${jToName}手前）で待機`, 'warn');
+        recordReplayEvent('disruption', `${jFromName}発→${jToName} 接続線待機へ移動`, 'warn', leg.fromSt);
+        continue;
+      }
+      t.state = 'blocked';
+      t.delay = Math.max(0, game.simMin - getExpectedTimeAtCurrentPos(t));
+      setTrainBubble(t, pendingJunctionWaitDis.bubbleText || pendingJunctionWaitDis.label, '#dc2626', game.simMin + 1);
+      continue;
+    }
+
     // 7. 間隔調整（フェーズ所定ヘッド比で柔軟に動作）
     if (t.headwayHoldUntil > game.simMin) {
       t.state = 'held';
@@ -5611,6 +6073,7 @@ function updateSim(dtMin) {
       const myPos = getTrainPhysicalContinuum(t);
       const behindLate = game.trains.find(o => {
         if (o.finished || o.id === t.id || o.isBranchService || o.dir !== t.dir || o.typeId !== t.typeId) return false;
+        if (o.state === 'pocket' || o.state === 'toDepot') return false;
         if (o.delay < headwayDelayThresh) return false;
         const oPos = getTrainPhysicalContinuum(o);
         if (oPos.lineId !== myPos.lineId) return false;
@@ -5749,7 +6212,7 @@ function updateSim(dtMin) {
 
     // 8. 臨時待避・所定待避の実行（優先度上位列車の通過待ち）
     if (atSt && curStId !== t.end && hasStationSiding(curStId, t.dir, t) && t.sidingPlan[curStId] &&
-        t.freightHaltReleasedStId !== curStId) {
+        t.freightHaltReleasedStId !== curStId && t.passReleasedStId !== curStId) {
       const isDelayedScheduledFreight = isFreightTrain(t) && t.freightGrade !== 'S' &&
         !!(t.scheduledSidings && t.scheduledSidings[curStId]) && (t.delay || 0) >= 1.5;
       const passWaitLimit = isDelayedScheduledFreight ? 18.0 : 12.0;
@@ -5758,10 +6221,25 @@ function updateSim(dtMin) {
         if (t.passingTargetId) {
           const candTarget = simStepTrainsById.get(t.passingTargetId);
           const target = (candTarget && !candTarget.finished && candTarget.state !== 'toDepot' && candTarget.state !== 'pocket') ? candTarget : null;
-          if (target && target.state === 'incident') {
+          const isYieldingToConnHub = !!(t.connYieldAuto && target && target.manualConnHubSt === curStId);
+          const isTargetStalled = !!(target && !isYieldingToConnHub && (
+            target.state === 'incident' ||
+            target.state === 'blocked' ||
+            target.state === 'connWait' ||
+            target.state === 'junctionWait' ||
+            target.stationHoldForBlock ||
+            target.freightHaltHeld ||
+            target.headwayHoldUntil > game.simMin ||
+            !!target.pendingSectionOpReserve ||
+            target.sectionOpHoldUntil > 0
+          ));
+          if (isTargetStalled) {
             t.passingTargetId = null;
             t.connYieldAuto = false;
-            t.sidingPlan[curStId] = false;
+            t.passReleasedStId = curStId;
+            if (t.bubble && t.bubble.text && t.bubble.text.endsWith('臨時待避')) {
+              t.bubble = null;
+            }
           } else {
             const clearMargin = isDynamicTrackStation(curStId, t.dir) ? 0.25 : 0.15;
             const targetPos = target ? getCachedStepPhysPos(target) : null;
@@ -5795,6 +6273,9 @@ function updateSim(dtMin) {
           if (t.connYieldAuto) {
             const hName = getTrainType(getActiveTypeId(higherBehind)).name;
             setTrainBubble(t, `接続・${hName}先行`, '#0284c7', game.simMin + 1.2);
+          } else if (!isDelayedScheduledFreight && !(t.scheduledSidings && t.scheduledSidings[curStId])) {
+            const stName = getStation(curStId)?.name || '';
+            setTrainBubble(t, `${stName} 臨時待避`, '#0284c7', game.simMin + 1.2);
           }
           continue;
         } else {
@@ -5896,7 +6377,7 @@ function updateSim(dtMin) {
 
     for (let oi = 0; oi < game.trains.length; oi++) {
       const o = game.trains[oi];
-      if (o.finished || o.id === t.id || o.dir !== t.dir || o.state === 'pocket' || o.state === 'toDepot' || o.state === 'junctionWait') continue;
+      if (o.finished || o.id === t.id || o.dir !== t.dir || o.state === 'pocket' || o.state === 'toDepot' || o.state === 'junctionWait' || o.junctionWaitId) continue;
       const oPhysPos = getCachedStepPhysPos(o);
       if (!oPhysPos || myDepPos.lineId !== oPhysPos.lineId) continue;
 
@@ -6006,5 +6487,6 @@ function updateSim(dtMin) {
   if (fullCount > (game.stats.maxFullCrowdStations || 0)) {
     game.stats.maxFullCrowdStations = fullCount;
   }
+  game._inUpdateSimStep = false;
   captureReplayFrame(false);
 }

@@ -8,7 +8,18 @@ let wasReplayPlayingBeforeOverlay = false;
 let selectedDifficulty = 'normal';
 let selectedGameMode = 'split';
 let decisionZoomOverview = false;
-let ttStationId = 'rakujo';
+let preDecisionViewBox = null;
+let decisionCameraTouched = false;
+let liveBoardHooksAttached = false;
+let liveActivePointers = new Map();
+let liveDragPan = null;
+let livePinchState = null;
+let suppressBoardClickUntil = 0;
+const _UI_SC = (typeof getActiveScenario === 'function' ? getActiveScenario() : null) || {};
+const _UI_META = _UI_SC.meta || {};
+const _UI_TEXTS = _UI_SC.texts || {};
+const _UI_SK = _UI_META.storageKeys || {};
+let ttStationId = _UI_META.defaultPocketStationId || ((typeof POCKET_TIMETABLE_STATIONS !== 'undefined' && POCKET_TIMETABLE_STATIONS[0]) ? POCKET_TIMETABLE_STATIONS[0].id : '');
 let ttDirId = 'down';
 let ttIncludeExtra = false;
 let ttCurrentEntries = [];
@@ -124,7 +135,8 @@ function setTheme(theme, persist = true) {
 }
 
 function buildSkyWindowSvg(sceneKey) {
-  const sc = SKY_WINDOW_SCENES[sceneKey] || SKY_WINDOW_SCENES.day_sunny;
+  const sc = SKY_WINDOW_SCENES && (SKY_WINDOW_SCENES[sceneKey] || SKY_WINDOW_SCENES.day_sunny || Object.values(SKY_WINDOW_SCENES)[0]);
+  if (!sc) return '';
   const gradId = `sky-g-${sceneKey}`;
   let extras = '';
 
@@ -232,21 +244,24 @@ function renderSkyWindow(bandKey = 'day', diffId = 'normal', isThunder = false) 
   const key = getSkyWindowSceneKey(bandKey, diffId, isThunder);
   if (key === lastRenderedSkyKey && el.firstChild !== null) return;
   lastRenderedSkyKey = key;
-  const sc = SKY_WINDOW_SCENES[key] || SKY_WINDOW_SCENES.day_sunny;
+  const sc = SKY_WINDOW_SCENES && (SKY_WINDOW_SCENES[key] || SKY_WINDOW_SCENES.day_sunny || Object.values(SKY_WINDOW_SCENES)[0]);
+  if (!sc) return;
   el.dataset.scene = key;
-  el.title = sc.label;
-  el.setAttribute('aria-label', sc.label);
+  el.title = sc.label || '';
+  el.setAttribute('aria-label', sc.label || '');
   el.innerHTML = buildSkyWindowSvg(key);
 }
 
-function updateHeaderModeBadge(modeId = null, diffId = null) {
+function updateHeaderModeBadge(modeId = null, diffId = null, freightEnabled = null) {
   const el = hudDomCache.modeDiff || (hudDomCache.modeDiff = document.getElementById('hud-mode-diff'));
   if (!el) return;
   const resolvedMode = modeId || ((typeof game !== 'undefined' && game && game.mode) ? game.mode : selectedGameMode);
   const resolvedDiff = diffId || ((typeof game !== 'undefined' && game && game.difficulty) ? game.difficulty : selectedDifficulty);
-  const resolvedFreight = (typeof game !== 'undefined' && game && typeof game.freightEnabled === 'boolean')
-    ? game.freightEnabled
-    : (typeof isFreightFeatureEnabled === 'function' ? isFreightFeatureEnabled() : true);
+  const resolvedFreight = typeof freightEnabled === 'boolean'
+    ? freightEnabled
+    : ((typeof game !== 'undefined' && game && typeof game.freightEnabled === 'boolean')
+        ? game.freightEnabled
+        : (typeof isFreightFeatureEnabled === 'function' ? isFreightFeatureEnabled() : true));
   const freightKey = resolvedFreight ? 'freight' : 'nofreight';
   const key = `${resolvedMode}:${resolvedDiff}:${freightKey}`;
   if (key === hudLastRendered.modeDiffKey) return;
@@ -262,8 +277,8 @@ function updateHeaderModeBadge(modeId = null, diffId = null) {
   el.dataset.diff = diffCfg.id;
 }
 
-const GAME_MODE_STORAGE_KEY = 'kosei_mode_v1';
-const DIFFICULTY_STORAGE_KEY = 'kosei_diff_v1';
+const GAME_MODE_STORAGE_KEY = _UI_SK.mode || 'mode_v1';
+const DIFFICULTY_STORAGE_KEY = _UI_SK.difficulty || 'diff_v1';
 
 function loadSavedGameMode() {
   try {
@@ -374,7 +389,7 @@ function renderHeaderDelayAndCounts(cumDelay, sysCounts, cancelledCount = 0, fre
   }
 }
 
-function renderHudSnapshot({ simMin, mode, difficulty, cumDelay, sysCounts, cancelledCount = 0, freightDelay = null, isThunder = false }) {
+function renderHudSnapshot({ simMin, mode, difficulty, cumDelay, sysCounts, cancelledCount = 0, freightDelay = null, freightEnabled = null, isThunder = false }) {
   const timeStr = formatTime(simMin);
   if (timeStr !== hudLastRendered.timeStr) {
     hudLastRendered.timeStr = timeStr;
@@ -384,7 +399,10 @@ function renderHudSnapshot({ simMin, mode, difficulty, cumDelay, sysCounts, canc
   const band = getTimeBandAt(simMin);
   const skyBandKey = (band.key === 'evening' && simMin >= 19 * 60) ? 'night' : band.key;
   renderSkyWindow(skyBandKey, difficulty, isThunder);
-  updateHeaderModeBadge(mode, difficulty);
+  const resolvedFreight = typeof freightEnabled === 'boolean'
+    ? freightEnabled
+    : (freightDelay !== null && freightDelay !== undefined ? true : null);
+  updateHeaderModeBadge(mode, difficulty, resolvedFreight);
   renderHeaderDelayAndCounts(cumDelay, sysCounts, cancelledCount, freightDelay);
 }
 
@@ -401,6 +419,7 @@ function returnToStart() {
   wasPausedBeforeOverlay = false;
   if (typeof dismissDecisionModal === 'function') dismissDecisionModal();
   if (typeof exitReplayMode === 'function') exitReplayMode(false);
+  if (typeof resetLiveZoom === 'function') resetLiveZoom(false);
   closeAllModals();
   document.getElementById('modal-start')?.classList.add('show');
   syncFreightToggleUi();
@@ -472,8 +491,37 @@ function formatDecisionDelayTag(delayMin) {
   return `<span class="dec-delay-tag ${cls}">+${d}分</span>`;
 }
 
+function applyDispatcherProfileToUi(dispatcherId = null) {
+  const disp = typeof getDispatcherConfig === 'function'
+    ? (dispatcherId ? getDispatcherConfig(dispatcherId) : getActiveDispatcher())
+    : (typeof CHARACTER_PROFILE !== 'undefined' ? CHARACTER_PROFILE : null);
+  if (!disp) return;
+  const startImg = document.getElementById('start-chara-img') || document.querySelector('#modal-start .start-chara-img');
+  if (startImg && disp.portraitSrc) {
+    startImg.src = disp.portraitSrc;
+    if (disp.portraitAlt || disp.name) startImg.alt = disp.portraitAlt || disp.name;
+  }
+  const aboutImg = document.getElementById('about-chara-img');
+  if (aboutImg && disp.portraitSrc) {
+    aboutImg.src = disp.portraitSrc;
+    if (disp.aboutAlt || disp.name) aboutImg.alt = disp.aboutAlt || disp.name;
+  }
+  const aboutTitle = document.getElementById('about-chara-title');
+  if (aboutTitle) {
+    aboutTitle.textContent = disp.aboutTitle || `キャラクター……「${disp.name || '指令'}」`;
+  }
+  const aboutSub = document.getElementById('about-chara-sub');
+  if (aboutSub) {
+    aboutSub.textContent = disp.aboutSub || disp.description || '';
+  }
+}
+
 function resolveDecisionPortraitKey(cfg) {
-  if (cfg.portraitKey && DECISION_PORTRAITS[cfg.portraitKey]) return cfg.portraitKey;
+  const disp = typeof getActiveDispatcher === 'function' ? getActiveDispatcher() : null;
+  const portraits = (disp && disp.portraits && typeof disp.portraits === 'object')
+    ? disp.portraits
+    : DECISION_PORTRAITS;
+  if (cfg.portraitKey && portraits && portraits[cfg.portraitKey]) return cfg.portraitKey;
   const maxDelay = Math.max(
     (cfg.train && cfg.train.delay) || 0,
     (cfg.connTrain && cfg.connTrain.delay) || 0,
@@ -512,7 +560,8 @@ function renderDecisionPortrait(cfg) {
 }
 
 function getDecisionStationId(cfg) {
-  if (!cfg) return 'mashu';
+  const fbSt = _UI_META.defaultFallbackStationId || ((typeof STATIONS_LIST !== 'undefined' && STATIONS_LIST[0]) ? STATIONS_LIST[0].id : '');
+  if (!cfg) return fbSt;
   if (cfg.stId) return cfg.stId;
   if (cfg.focusSt) return cfg.focusSt;
   if (cfg.train) {
@@ -522,7 +571,7 @@ function getDecisionStationId(cfg) {
       if (leg && leg.fromSt) return leg.fromSt;
     }
   }
-  return 'mashu';
+  return fbSt;
 }
 
 function getDenseClusterInfo(stId, cfg) {
@@ -570,23 +619,52 @@ function getDenseClusterInfo(stId, cfg) {
   };
 }
 
+function resolveAutoActionPolicy(policyVal, cfg) {
+  if (typeof policyVal === 'function') {
+    try {
+      return !!policyVal(cfg, { game, crowds: game ? game.crowds : null });
+    } catch (e) {
+      return false;
+    }
+  }
+  if (typeof policyVal === 'boolean') return policyVal;
+  if (policyVal === 'skip' || policyVal === 'never' || policyVal === 'decline') return false;
+  return true;
+}
+
 function computeOptimalDecision(cfg) {
   if (!cfg || cfg.yesDisabled) return false;
+  const autoPol = (typeof getDispatcherPolicy === 'function')
+    ? getDispatcherPolicy(game).autoDecision
+    : {
+        turnbackMinDelay: 12,
+        pairConnMaxFeederDelay: 8,
+        headwayMaxHoldMin: 6,
+        passing: 'execute',
+        reroute: 'execute',
+        sectionOp: 'execute',
+        freightReleaseMode: 'execute',
+        freightReleaseTrain: 'execute',
+        extraStop: { minGap: 35, minCrowd: 45, minDelay: 8 },
+      };
   if (cfg.kind === 'turnback') {
-    if (cfg.stId === 'mashu' && cfg.train && cfg.train.dir === 'down' &&
+    const tbStObj = getStation(cfg.stId);
+    const tbCfg = tbStObj && tbStObj.layout && tbStObj.layout.turnback;
+    if (tbCfg && tbCfg.type === 'depot' && tbCfg.guardDownstreamWait && cfg.train && cfg.train.dir === 'down' &&
         typeof NETWORK !== 'undefined' && typeof game !== 'undefined' && game) {
-      const mashuPos = NETWORK.getLinePositionMin('mashu');
+      const tbLineId = tbStObj.lineId;
+      const tbPos = NETWORK.getLinePositionMin(cfg.stId);
       const eastDownAlive = (game.trains || []).some(o => {
         if (o.finished || o.id === cfg.train.id || o.dir !== 'down') return false;
         if (o.state === 'pocket' || o.state === 'toDepot') return false;
         const pos = typeof getTrainPhysicalContinuum === 'function' ? getTrainPhysicalContinuum(o) : null;
-        return !!(pos && pos.lineId === 'main' && pos.contMin > mashuPos + 0.5);
+        return !!(pos && pos.lineId === tbLineId && pos.contMin > tbPos + 0.5);
       });
       let eastHighDissat = false;
       for (const st of STATIONS_LIST) {
-        if (st.lineId !== 'main' || st.crowdTarget) continue;
-        if (NETWORK.getLinePositionMin(st.id) <= mashuPos + 0.5) continue;
-        const downCh = game.stationWaitChannels && game.stationWaitChannels[`main:down:${st.id}`];
+        if (st.lineId !== tbLineId || st.crowdTarget) continue;
+        if (NETWORK.getLinePositionMin(st.id) <= tbPos + 0.5) continue;
+        const downCh = game.stationWaitChannels && game.stationWaitChannels[`${tbLineId}:down:${st.id}`];
         const chVal = downCh
           ? (downCh.finished ? 0 : computeWaitDissatisfaction(Math.max(0, game.simMin - downCh.lastResetMin), downCh.activeHeadway, downCh.extraDissat))
           : ((game.crowds && game.crowds[st.id]) || 0);
@@ -598,38 +676,43 @@ function computeOptimalDecision(cfg) {
       }
       if (!eastDownAlive || eastHighDissat) return false;
     }
-    return !!(cfg.train && (cfg.train.delay || 0) >= 12);
+    return !!(cfg.train && (cfg.train.delay || 0) >= autoPol.turnbackMinDelay);
   }
   if (cfg.kind === 'pairConn') {
     if (cfg.connTrain && typeof isTrainStoppedForDisruption === 'function' && isTrainStoppedForDisruption(cfg.connTrain)) {
       return false;
     }
+    if (cfg.connTrain && cfg.train && typeof isSameTrackFeederBlockedBehind === 'function' &&
+        isSameTrackFeederBlockedBehind(cfg.train, cfg.connTrain, cfg.stId, cfg.feederStId)) {
+      return false;
+    }
     const connDelay = (cfg.connTrain && cfg.connTrain.delay) || 0;
-    return connDelay <= 8;
+    return connDelay <= autoPol.pairConnMaxFeederDelay;
   }
   if (cfg.kind === 'headway') {
-    return (cfg.holdMin || 0) <= 6;
+    return (cfg.holdMin || 0) <= autoPol.headwayMaxHoldMin;
   }
   if (cfg.kind === 'passing') {
-    return true;
+    return resolveAutoActionPolicy(autoPol.passing, cfg);
   }
   if (cfg.kind === 'extraStop') {
-    const targetStId = cfg.stId || cfg.focusSt || 'kurie';
+    const targetStId = cfg.stId || cfg.focusSt || _UI_META.defaultConnFocusStationId || _UI_META.defaultFallbackStationId || '';
     const cid = typeof getCrowdStationId === 'function' ? getCrowdStationId(targetStId) : targetStId;
     const crowd = (game.crowds && game.crowds[cid]) || 0;
-    return (cfg.maxGap || 0) >= 35 || crowd >= 45 || ((cfg.train && cfg.train.delay) || 0) >= 8;
+    const esPol = autoPol.extraStop || { minGap: 35, minCrowd: 45, minDelay: 8 };
+    return (cfg.maxGap || 0) >= esPol.minGap || crowd >= esPol.minCrowd || ((cfg.train && cfg.train.delay) || 0) >= esPol.minDelay;
   }
   if (cfg.kind === 'reroute') {
-    return true;
+    return resolveAutoActionPolicy(autoPol.reroute, cfg);
   }
   if (cfg.kind === 'freightReleaseMode') {
-    return true;
+    return resolveAutoActionPolicy(autoPol.freightReleaseMode, cfg);
   }
   if (cfg.kind === 'freightReleaseTrain') {
-    return true;
+    return resolveAutoActionPolicy(autoPol.freightReleaseTrain, cfg);
   }
   if (cfg.kind === 'sectionOp') {
-    return true;
+    return resolveAutoActionPolicy(autoPol.sectionOp, cfg);
   }
   return false;
 }
@@ -678,16 +761,19 @@ function showDecisionModal(cfg) {
 
   game.paused = true;
   pendingDecision = cfg;
+  if (preDecisionViewBox === null) {
+    const baseVb = (typeof targetViewBox !== 'undefined' && Array.isArray(targetViewBox))
+      ? targetViewBox
+      : ((typeof currentViewBox !== 'undefined' && Array.isArray(currentViewBox)) ? currentViewBox : BOARD_CONFIG.defaultViewBox);
+    preDecisionViewBox = [...baseVb];
+    decisionCameraTouched = false;
+  }
   decisionZoomOverview = false;
   if (cfg.focusSt !== undefined) {
     zoomToStation(cfg.focusSt);
   }
-  const zoomBtn = document.getElementById('dec-zoom-btn');
-  if (zoomBtn) {
-    zoomBtn.style.display = cfg.focusSt !== undefined ? '' : 'none';
-    zoomBtn.textContent = '全体を見る';
-    zoomBtn.classList.remove('active');
-  }
+  syncDecisionZoomUi();
+  syncLiveZoomUi();
   renderDecisionPortrait(cfg);
   document.getElementById('dec-title').textContent = cfg.stationTitle || cfg.title;
   document.getElementById('dec-badge').textContent = cfg.badge || '運行判断';
@@ -704,6 +790,295 @@ function showDecisionModal(cfg) {
   playSe('decision', 'open');
 }
 
+function syncDecisionZoomUi() {
+  const zoomBtn = document.getElementById('dec-zoom-btn');
+  const decModal = document.getElementById('modal-decision');
+  const hasFocus = !!(pendingDecision && pendingDecision.focusSt !== undefined);
+  if (zoomBtn) {
+    zoomBtn.style.display = hasFocus ? '' : 'none';
+    zoomBtn.textContent = decisionZoomOverview ? '拡大へ戻る' : '全体を見る';
+    zoomBtn.classList.toggle('active', !!decisionZoomOverview);
+  }
+  if (decModal) {
+    decModal.classList.toggle('is-overview', !!decisionZoomOverview);
+  }
+}
+
+function syncDecisionZoomWithViewBox() {
+  if (!pendingDecision || pendingDecision.focusSt === undefined) return;
+  if (typeof isBoardViewZoomed !== 'function') return;
+  const shouldBeOverview = !isBoardViewZoomed(currentViewBox);
+  if (decisionZoomOverview !== shouldBeOverview) {
+    decisionZoomOverview = shouldBeOverview;
+    syncDecisionZoomUi();
+    syncBgmDuckState();
+    if (typeof renderBoard === 'function') renderBoard();
+  }
+}
+
+function syncLiveZoomUi() {
+  const bar = document.getElementById('live-zoom-bar');
+  const boardArea = document.getElementById('board-area');
+  const appEl = document.getElementById('app');
+  const isReplay = !!(appEl && appEl.classList.contains('is-replay'));
+  const activeVb = (typeof viewBoxAnimId !== 'undefined' && viewBoxAnimId !== null && typeof targetViewBox !== 'undefined' && Array.isArray(targetViewBox))
+    ? targetViewBox
+    : currentViewBox;
+  const zoomed = typeof isBoardViewZoomed === 'function' ? isBoardViewZoomed(activeVb) : false;
+  const showBar = !isReplay && !pendingDecision && zoomed;
+  if (bar) bar.classList.toggle('show', showBar);
+  if (boardArea) {
+    boardArea.classList.toggle('is-live-zoomed', !isReplay && zoomed);
+    if (!zoomed || isReplay) boardArea.classList.remove('is-live-panning');
+  }
+}
+
+function resetLiveZoom(animate = true) {
+  liveDragPan = null;
+  livePinchState = null;
+  liveActivePointers.clear();
+  if (animate && typeof resetZoom === 'function') {
+    resetZoom();
+    if (typeof playSe === 'function') playSe('ui', 'soft');
+  } else if (typeof setSvgViewBoxImmediate === 'function') {
+    setSvgViewBoxImmediate(BOARD_CONFIG.defaultViewBox);
+  }
+  syncLiveZoomUi();
+}
+
+function markLiveCameraManualChange() {
+  if (pendingDecision) {
+    decisionCameraTouched = true;
+  }
+}
+
+function ensureLiveBoardZoomHooks() {
+  if (liveBoardHooksAttached) return;
+  const boardArea = document.getElementById('board-area');
+  if (!boardArea) return;
+  liveBoardHooksAttached = true;
+
+  const isActiveLiveBoard = (ev) => {
+    const app = document.getElementById('app');
+    if (app && app.classList.contains('is-replay')) return false;
+    if (typeof game === 'undefined' || !game || !game.running) return false;
+    if (document.querySelector('.overlay.show:not(#modal-decision)')) return false;
+    if (ev.target && ev.target.closest) {
+      if (ev.target.closest('#live-zoom-bar') || ev.target.closest('#replay-zoom-bar')) return false;
+      if (ev.target.closest('#modal-decision .tb-card')) return false;
+    }
+    return true;
+  };
+
+  const getPinchMetrics = (p1, p2) => ({
+    dist: Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+    midX: (p1.x + p2.x) * 0.5,
+    midY: (p1.y + p2.y) * 0.5,
+  });
+
+  const beginPinchFromActivePointers = () => {
+    if (liveActivePointers.size < 2) return;
+    if (typeof cancelSvgViewBoxAnim === 'function') cancelSvgViewBoxAnim();
+    const pts = Array.from(liveActivePointers.values());
+    const m = getPinchMetrics(pts[0], pts[1]);
+    const vb0 = (typeof currentViewBox !== 'undefined' && currentViewBox)
+      ? [...currentViewBox]
+      : [...BOARD_CONFIG.defaultViewBox];
+    const svg = document.getElementById('track-svg');
+    const ctm = (svg && typeof svg.getScreenCTM === 'function') ? svg.getScreenCTM() : null;
+    const rect = svg ? svg.getBoundingClientRect() : { width: 1, height: 1 };
+    const svgDispW = (ctm && ctm.a > 1e-6) ? (vb0[2] * ctm.a) : Math.max(1, rect.width);
+    const svgDispH = (ctm && ctm.d > 1e-6) ? (vb0[3] * ctm.d) : Math.max(1, rect.height);
+    const anchorSvg = typeof clientToSvgCoords === 'function'
+      ? clientToSvgCoords(m.midX, m.midY)
+      : { x: vb0[0] + vb0[2] * 0.5, y: vb0[1] + vb0[3] * 0.5 };
+    livePinchState = {
+      dist0: m.dist,
+      midX: m.midX,
+      midY: m.midY,
+      vb0,
+      svgDispW,
+      svgDispH,
+      anchorSvg,
+      anchorFracX: (anchorSvg.x - vb0[0]) / Math.max(1, vb0[2]),
+      anchorFracY: (anchorSvg.y - vb0[1]) / Math.max(1, vb0[3]),
+    };
+    liveDragPan = null;
+    boardArea.classList.remove('is-live-panning');
+    suppressBoardClickUntil = performance.now() + 350;
+  };
+
+  boardArea.addEventListener('click', (ev) => {
+    if (ev.target && ev.target.closest &&
+        (ev.target.closest('#live-zoom-bar') || ev.target.closest('#replay-zoom-bar'))) {
+      return;
+    }
+    if (performance.now() < suppressBoardClickUntil) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  }, true);
+
+  boardArea.addEventListener('pointerdown', (ev) => {
+    if (!isActiveLiveBoard(ev)) return;
+    if (ev.pointerType === 'mouse' && ev.button !== undefined && ev.button !== 0) return;
+
+    liveActivePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, type: ev.pointerType || 'mouse' });
+    if (typeof boardArea.setPointerCapture === 'function') {
+      try { boardArea.setPointerCapture(ev.pointerId); } catch (e) {}
+    }
+
+    if (liveActivePointers.size >= 2) {
+      if (typeof cancelSvgViewBoxAnim === 'function') cancelSvgViewBoxAnim();
+      beginPinchFromActivePointers();
+      syncDecisionZoomWithViewBox();
+      syncLiveZoomUi();
+      return;
+    }
+
+    const activeVb = (typeof viewBoxAnimId !== 'undefined' && viewBoxAnimId !== null && typeof targetViewBox !== 'undefined' && Array.isArray(targetViewBox))
+    ? targetViewBox
+    : currentViewBox;
+  const zoomed = typeof isBoardViewZoomed === 'function' ? isBoardViewZoomed(activeVb) : false;
+    if (zoomed) {
+      liveDragPan = {
+        pointerId: ev.pointerId,
+        pointerType: ev.pointerType || 'mouse',
+        startX: ev.clientX,
+        startY: ev.clientY,
+        lastX: ev.clientX,
+        lastY: ev.clientY,
+        moved: false,
+      };
+    }
+  });
+
+  boardArea.addEventListener('pointermove', (ev) => {
+    if (!liveActivePointers.has(ev.pointerId)) return;
+    liveActivePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, type: ev.pointerType || 'mouse' });
+
+    if (liveActivePointers.size >= 2 && livePinchState) {
+      if (typeof setSvgViewBoxImmediate !== 'function') return;
+      const pts = Array.from(liveActivePointers.values());
+      const m = getPinchMetrics(pts[0], pts[1]);
+      const vb0 = livePinchState.vb0;
+      const maxW = BOARD_CONFIG.width;
+      const maxH = BOARD_CONFIG.height;
+      const minScale = Math.max(180 / vb0[2], 176 / vb0[3]);
+      const maxScale = Math.min(maxW / vb0[2], maxH / vb0[3]);
+      const clampedScale = Math.max(minScale, Math.min(maxScale, livePinchState.dist0 / m.dist));
+      const nextW = vb0[2] * clampedScale;
+      const nextH = vb0[3] * clampedScale;
+      if (nextW >= maxW * 0.96 && nextH >= maxH * 0.96) {
+        setSvgViewBoxImmediate(BOARD_CONFIG.defaultViewBox);
+      } else {
+        const dxMid = m.midX - livePinchState.midX;
+        const dyMid = m.midY - livePinchState.midY;
+        const nextX = livePinchState.anchorSvg.x - livePinchState.anchorFracX * nextW - dxMid * (nextW / Math.max(1, livePinchState.svgDispW));
+        const nextY = livePinchState.anchorSvg.y - livePinchState.anchorFracY * nextH - dyMid * (nextH / Math.max(1, livePinchState.svgDispH));
+        setSvgViewBoxImmediate([nextX, nextY, nextW, nextH]);
+      }
+      suppressBoardClickUntil = performance.now() + 350;
+      markLiveCameraManualChange();
+      syncLiveZoomUi();
+      syncDecisionZoomWithViewBox();
+      return;
+    }
+
+    if (liveDragPan && ev.pointerId === liveDragPan.pointerId) {
+      const dxTotal = ev.clientX - liveDragPan.startX;
+      const dyTotal = ev.clientY - liveDragPan.startY;
+      const moveThresh = liveDragPan.pointerType === 'touch' ? 8 : 6;
+      if (!liveDragPan.moved && Math.hypot(dxTotal, dyTotal) >= moveThresh) {
+        if (typeof cancelSvgViewBoxAnim === 'function') cancelSvgViewBoxAnim();
+        liveDragPan.moved = true;
+        boardArea.classList.add('is-live-panning');
+      }
+      if (liveDragPan.moved && typeof panSvgViewBoxByClientDelta === 'function') {
+        panSvgViewBoxByClientDelta(ev.clientX - liveDragPan.lastX, ev.clientY - liveDragPan.lastY);
+        markLiveCameraManualChange();
+        syncLiveZoomUi();
+      }
+      liveDragPan.lastX = ev.clientX;
+      liveDragPan.lastY = ev.clientY;
+    }
+  });
+
+  const finishLivePointer = (ev) => {
+    const hadPointer = liveActivePointers.delete(ev.pointerId);
+    if (!hadPointer && (!liveDragPan || ev.pointerId !== liveDragPan.pointerId)) return;
+    if (typeof boardArea.releasePointerCapture === 'function') {
+      try { boardArea.releasePointerCapture(ev.pointerId); } catch (e) {}
+    }
+
+    if (livePinchState) {
+      suppressBoardClickUntil = performance.now() + 350;
+      if (liveActivePointers.size >= 2) {
+        beginPinchFromActivePointers();
+      } else {
+        livePinchState = null;
+        if (liveActivePointers.size === 1) {
+          const [remId, remPt] = liveActivePointers.entries().next().value;
+          if (typeof isBoardViewZoomed === 'function' && isBoardViewZoomed(currentViewBox)) {
+            liveDragPan = {
+              pointerId: remId,
+              pointerType: remPt.type || 'touch',
+              startX: remPt.x,
+              startY: remPt.y,
+              lastX: remPt.x,
+              lastY: remPt.y,
+              moved: true,
+            };
+          }
+        }
+      }
+      return;
+    }
+
+    if (liveDragPan && ev.pointerId === liveDragPan.pointerId) {
+      const wasMoved = liveDragPan.moved;
+      liveDragPan = null;
+      boardArea.classList.remove('is-live-panning');
+      if (wasMoved) {
+        suppressBoardClickUntil = performance.now() + 300;
+      }
+    }
+  };
+
+  boardArea.addEventListener('pointerup', finishLivePointer);
+  boardArea.addEventListener('pointercancel', finishLivePointer);
+
+  boardArea.addEventListener('wheel', (ev) => {
+    if (!isActiveLiveBoard(ev)) return;
+    ev.preventDefault();
+    if (typeof cancelSvgViewBoxAnim === 'function') cancelSvgViewBoxAnim();
+    if (typeof clientToSvgCoords !== 'function' || typeof setSvgViewBoxImmediate !== 'function') return;
+    const factor = ev.deltaY < 0 ? 0.84 : 1.19;
+    const vb = (typeof currentViewBox !== 'undefined' && currentViewBox) ? currentViewBox : BOARD_CONFIG.defaultViewBox;
+    const minScale = Math.max(180 / vb[2], 176 / vb[3]);
+    const maxScale = Math.min(BOARD_CONFIG.width / vb[2], BOARD_CONFIG.height / vb[3]);
+    const clampedFactor = Math.max(minScale, Math.min(maxScale, factor));
+    const nextW = vb[2] * clampedFactor;
+    const nextH = vb[3] * clampedFactor;
+    if (nextW >= BOARD_CONFIG.width * 0.96 && nextH >= BOARD_CONFIG.height * 0.96) {
+      setSvgViewBoxImmediate(BOARD_CONFIG.defaultViewBox);
+    } else {
+      const anchor = clientToSvgCoords(ev.clientX, ev.clientY);
+      const rx = (anchor.x - vb[0]) / Math.max(1, vb[2]);
+      const ry = (anchor.y - vb[1]) / Math.max(1, vb[3]);
+      setSvgViewBoxImmediate([
+        anchor.x - rx * nextW,
+        anchor.y - ry * nextH,
+        nextW,
+        nextH,
+      ]);
+    }
+    markLiveCameraManualChange();
+    syncLiveZoomUi();
+    syncDecisionZoomWithViewBox();
+  }, { passive: false });
+}
+
 function syncBgmDuckState() {
   if (typeof setBgmDuckFactor !== 'function') return;
   const ttEl = document.getElementById('modal-timetable');
@@ -716,24 +1091,17 @@ function syncBgmDuckState() {
 function toggleDecisionZoom() {
   if (!pendingDecision || pendingDecision.focusSt === undefined) return;
   decisionZoomOverview = !decisionZoomOverview;
-  const zoomBtn = document.getElementById('dec-zoom-btn');
-  const decModal = document.getElementById('modal-decision');
-  if (decModal) decModal.classList.toggle('is-overview', decisionZoomOverview);
   if (decisionZoomOverview) {
     resetZoom();
-    if (zoomBtn) {
-      zoomBtn.textContent = '拡大へ戻る';
-      zoomBtn.classList.add('active');
-    }
+    syncDecisionZoomUi();
     syncBgmDuckState();
+    if (typeof renderBoard === 'function') renderBoard();
     playSe('ui', 'soft');
   } else {
     zoomToStation(pendingDecision.focusSt);
-    if (zoomBtn) {
-      zoomBtn.textContent = '全体を見る';
-      zoomBtn.classList.remove('active');
-    }
+    syncDecisionZoomUi();
     syncBgmDuckState();
+    if (typeof renderBoard === 'function') renderBoard();
     playSe('ui', 'click');
   }
 }
@@ -789,23 +1157,23 @@ function openSectionOpDecision(train, stId, sopCand) {
   const destSt = getStation(sopCand.destStId);
   const destName = destSt ? destSt.name : '';
   const busy = !!sopCand.busy;
-  const role = sopCand.role || (sopCand.lineId === 'main' ? 'turnback_center_siding' : 'inline_turnback');
+  const lineObj = sopCand.lineId && LINES ? LINES[sopCand.lineId] : null;
+  const role = sopCand.role || (!(lineObj && lineObj.isBranchLine) ? 'turnback_center_siding' : 'inline_turnback');
   const isPocket = role === 'turnback_pocket';
   const isImmediate = role === 'immediate_center_siding';
   const isReserve = role === 'reserve_center_siding';
   const dirLabel = isPocket ? '下り' : '上り';
-  const haltRangeLabel = isPocket
-    ? '馬東〜舞原 抑止中'
-    : (sopCand.lineId === 'main' ? '洛条〜鶴翼市 抑止中' : '栗江〜南瑞口 抑止中');
+  const sopMeta = (tbSt && tbSt.layout && tbSt.layout.sectionOp) || (st && st.layout && st.layout.sectionOpTrigger) || {};
+  const haltRangeLabel = sopMeta.haltRangeLabel || '前方区間 抑止中';
   const opDesc = isImmediate
     ? `${tbStName}中線から即時 → ${destName}行各停`
     : isReserve
       ? `${tbStName}中線空き待ち → 折返し${destName}行各停`
       : isPocket
-        ? `引き上げ線経由 → 5分後 ${destName}行各停`
-        : sopCand.lineId === 'main'
-          ? `${tbStName}止まり → 5分後 ${destName}行各停`
-          : `${tbStName}折返し → 5分後 ${destName}行各停`;
+        ? `引き上げ線経由 → ${sopCand.intervalMin || 5}分後 ${destName}行各停`
+        : !(lineObj && lineObj.isBranchLine)
+          ? `${tbStName}止まり → ${sopCand.intervalMin || 5}分後 ${destName}行各停`
+          : `${tbStName}折返し → ${sopCand.intervalMin || 5}分後 ${destName}行各停`;
   const titleText = isImmediate
     ? `${tbStName}中線 即時折返し`
     : isReserve
@@ -853,7 +1221,10 @@ function openPairConnDecision(waitTrain, connTrain, hubStId, feederStId) {
   const connTypeStr = getTrainType(connTrain.typeId).name;
   const isCrossLine = hubStId !== feederStId || waitTrain.isBranchService || connTrain.isBranchService;
   const badgeText = isCrossLine ? '支線接続' : '接続待ち';
-  const focusSt = (isCrossLine && (hubStId === 'kurie' || feederStId === 'kurie')) ? 'kurie_branch' : hubStId;
+  const hubFocus = hubSt && hubSt.layout && hubSt.layout.connFocusStationId;
+  const feederStObj = getStation(feederStId);
+  const feederFocus = feederStObj && feederStObj.layout && feederStObj.layout.connFocusStationId;
+  const focusSt = isCrossLine ? (hubFocus || feederFocus || hubStId) : hubStId;
 
   showDecisionModal({
     kind: 'pairConn',
@@ -896,6 +1267,7 @@ function openHeadwayDecision(train, behindLate, stId) {
     focusSt: stId,
     stId,
     train,
+    behindLate,
     holdMin,
     stationTitle: `${stName}駅`,
     badge: '間隔調整',
@@ -1022,7 +1394,7 @@ function openRerouteDecision(train, plan) {
 
 function openFreightReleaseModeDecision(heldFreights) {
   if (!heldFreights || heldFreights.length === 0) return;
-  const firstStId = heldFreights[0].freightHaltHeldStId || heldFreights[0].currentStationId || 'mashu';
+  const firstStId = heldFreights[0].freightHaltHeldStId || heldFreights[0].currentStationId || _UI_META.defaultFallbackStationId || '';
   const locNames = heldFreights.slice(0, 3).map(tr => {
     const stId = tr.freightHaltHeldStId || tr.currentStationId;
     return (stId && getStation(stId)?.name) || '待避線';
@@ -1034,6 +1406,7 @@ function openFreightReleaseModeDecision(heldFreights) {
     _bypassDenseCheck: true,
     focusSt: firstStId,
     stId: firstStId,
+    targetTrains: heldFreights,
     portraitKey: 'light',
     stationTitle: '抑止した貨物列車の運転再開',
     badge: '貨物抑止解除',
@@ -1096,9 +1469,16 @@ function openFreightReleaseTrainDecision(train, stId) {
   });
 }
 
-function dismissDecisionModal() {
+function dismissDecisionModal(opts = {}) {
+  const preserveCamera = !!(opts && opts.preserveCamera);
+  const wasCameraTouched = decisionCameraTouched;
+  const restoreVb = (!preserveCamera && !wasCameraTouched) ? preDecisionViewBox : null;
   pendingDecision = null;
   decisionZoomOverview = false;
+  if (!preserveCamera) {
+    preDecisionViewBox = null;
+    decisionCameraTouched = false;
+  }
   const modal = document.getElementById('modal-decision');
   if (modal) modal.classList.remove('show', 'is-overview');
   const zoomBtn = document.getElementById('dec-zoom-btn');
@@ -1107,9 +1487,14 @@ function dismissDecisionModal() {
     zoomBtn.classList.remove('active');
   }
   syncBgmDuckState();
-  if (typeof resetZoom === 'function') {
-    resetZoom();
+  if (!preserveCamera && !wasCameraTouched) {
+    if (restoreVb && typeof animateSvgViewBox === 'function') {
+      animateSvgViewBox(restoreVb);
+    } else if (typeof resetZoom === 'function') {
+      resetZoom();
+    }
   }
+  syncLiveZoomUi();
   if (typeof renderBoard === 'function') renderBoard();
 }
 
@@ -1143,8 +1528,11 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
         game.stats.lastTurnbackMin = game.simMin;
         game.stats.lastTurnbackDir = train.dir;
         game.stats.fleetDrift++;
-        if (stId === 'kurie') game.stats.usedKurie = true;
-        else if (stId === 'mashu') game.stats.mashuTurnbackCount = (game.stats.mashuTurnbackCount || 0) + 1;
+        const tbHooks = getStation(stId)?.statHooks;
+        if (tbHooks) {
+          if (tbHooks.turnbackFlag) game.stats[tbHooks.turnbackFlag] = true;
+          if (tbHooks.turnbackCountKey) game.stats[tbHooks.turnbackCountKey] = (game.stats[tbHooks.turnbackCountKey] || 0) + 1;
+        }
         pushRadio(`${autoTag}${stName}打切り (${formatTime(slot.depAtSt)}発まで待機・中線進入)`, 'warn');
         if (!isAuto) playSe('decision', 'yes');
       } else {
@@ -1161,8 +1549,11 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
         game.stats.lastTurnbackMin = game.simMin;
         game.stats.lastTurnbackDir = train.dir;
         game.stats.fleetDrift++;
-        if (stId === 'kurie') game.stats.usedKurie = true;
-        else if (stId === 'mashu') game.stats.mashuTurnbackCount = (game.stats.mashuTurnbackCount || 0) + 1;
+        const tbHooks = getStation(stId)?.statHooks;
+        if (tbHooks) {
+          if (tbHooks.turnbackFlag) game.stats[tbHooks.turnbackFlag] = true;
+          if (tbHooks.turnbackCountKey) game.stats[tbHooks.turnbackCountKey] = (game.stats[tbHooks.turnbackCountKey] || 0) + 1;
+        }
         pushRadio(`${autoTag}${stName}打切り (${formatTime(slot.depAtSt)}発まで待機)`, 'warn');
         if (!isAuto) playSe('decision', 'yes');
       }
@@ -1258,7 +1649,7 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
         };
         pushRadio(`${autoTag}${stName} 区間運転予約（${tbName}中線空き待ち・折返し${destName}行各停）`, 'warn');
         if (!isAuto) playSe('decision', 'yes');
-      } else if (sopCand.lineId === 'main') {
+      } else if (sopCand.role !== 'inline_turnback') {
         const ivMin = sopCand.intervalMin || 5.0;
         const slot = typeof buildSectionOpSlot === 'function'
           ? buildSectionOpSlot(tbStId, sopCand.oppDir || 'down', destStId, game.simMin + ivMin)
@@ -1291,7 +1682,7 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
         const depAt = game.simMin + (sopCand.intervalMin || 5.0);
         train.dwellLeft = sopCand.intervalMin || 5.0;
         train.state = 'dwelling';
-        train.pendingSectionOpKonan = { depAtSt: depAt };
+        train.pendingSectionOpInline = { stId: sopCand.turnbackStId || sopCand.stId, depAtSt: depAt };
         train.bubble = {
           text: `${formatTime(depAt)}発 ${destName}行へ折返し`,
           color: '#d97706',
@@ -1303,6 +1694,11 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
         if (!isAuto) playSe('decision', 'yes');
       }
     } else {
+      if (train && (role === 'turnback_pocket' || role === 'inline_turnback') && typeof resetStationWaitChannel === 'function' && typeof recordStationServicePass === 'function') {
+        const effTypeId = getActiveTypeId(train);
+        resetStationWaitChannel(train, stId, effTypeId);
+        recordStationServicePass(train.dir, stId);
+      }
       pushRadio(`${autoTag}${stName} 区間運転せず運転継続`, 'ok');
       if (!isAuto) playSe('decision', 'no');
     }
@@ -1326,13 +1722,14 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
       if (isFinalConn) {
         game.stats.finalConnWaitCount = (game.stats.finalConnWaitCount || 0) + 1;
       }
-      if (stId === 'mashu') game.stats.usedMashuConn = true;
-      else if (stId === 'kurie') game.stats.usedKurieConn = true;
+      const connHooks = getStation(stId)?.statHooks;
+      if (connHooks && connHooks.connFlag) game.stats[connHooks.connFlag] = true;
       pushRadio(`${autoTag}${stName} 遅れ${connTypeStr}接続待ち`, 'warn');
       if (!isAuto) playSe('decision', 'yes');
     } else {
       game.stats.cutCount = (game.stats.cutCount || 0) + 1;
-      if (stId === 'mashu') game.stats.usedMashuCut = true;
+      const cutHooks = getStation(stId)?.statHooks;
+      if (cutHooks && cutHooks.cutFlag) game.stats[cutHooks.cutFlag] = true;
       if (typeof addStationWaitPenalty === 'function') {
         addStationWaitPenalty(stId, train, 16);
         if (typeof updateStationDissatisfactions === 'function') updateStationDissatisfactions();
@@ -1471,7 +1868,30 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
 function resolveDecision(yes) {
   if (!pendingDecision) return;
   const cfg = pendingDecision;
-  dismissDecisionModal();
+  const savedCameraTouched = decisionCameraTouched;
+  const savedRestoreVb = !savedCameraTouched ? preDecisionViewBox : null;
+  dismissDecisionModal({ preserveCamera: true });
+
+  const finalizeCameraIfNoChain = () => {
+    if (game) {
+      game._lastStepView = null;
+      game._lastStepViewSimMin = null;
+    }
+    if (!pendingDecision) {
+      preDecisionViewBox = null;
+      decisionCameraTouched = false;
+      if (!savedCameraTouched) {
+        if (savedRestoreVb && typeof animateSvgViewBox === 'function') {
+          animateSvgViewBox(savedRestoreVb);
+        } else if (typeof resetZoom === 'function') {
+          resetZoom();
+        }
+      }
+      syncLiveZoomUi();
+      game.paused = false;
+    }
+    if (typeof renderBoard === 'function') renderBoard();
+  };
 
   if (cfg.kind === 'clusterPrompt') {
     if (!yes) {
@@ -1487,12 +1907,12 @@ function resolveDecision(yes) {
     pushRadio(`${stName}周辺 密集整理をおまかせ実行`, 'warn');
     playSe('decision', 'yes');
     applyDecisionOutcome(cfg.innerCfg, autoYes, { isAuto: true });
-    if (!pendingDecision) game.paused = false;
+    finalizeCameraIfNoChain();
     return;
   }
 
   applyDecisionOutcome(cfg, yes, { isAuto: false });
-  if (!pendingDecision) game.paused = false;
+  finalizeCameraIfNoChain();
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,6 +2061,16 @@ function finishGame() {
   lastCompletedReplay = (game && game.replay && game.replay.frames.length > 0) ? {
     mode: game.mode,
     difficulty: game.difficulty,
+    dispatcherId: typeof getDispatcherConfig === 'function' ? getDispatcherConfig(game.dispatcherId).id : undefined,
+    dayIndex: game.dayIndex || 1,
+    shiftDay: game.shiftDay || game.dayIndex || 1,
+    serviceDay: game.serviceDay || game.dayIndex || 1,
+    startWeekday: game.startWeekday || null,
+    weekday: game.weekday || null,
+    dayKind: game.dayKind || 'normal',
+    totalDays: game.totalDays || 1,
+    displayTrainNo: null,
+    endReason: game.endReason || null,
     freightEnabled: !!game.freightEnabled,
     isCursedEx: !!game.isCursedEx,
     cumDelay: game.cumDelay,
@@ -1667,95 +2097,39 @@ function buildDepartmentReports(runState, srcStats, sysCounts, cancelCnt) {
   const driftInt = Math.round(srcStats.fleetDrift || 0);
   const isCont = runState.mode === 'continuous';
   const waitMap = srcStats.longestWaitByLine || {};
-  const hasManned100MinWait = ['main', 'tsuka'].some(lk => {
+  const reportLines = typeof getReportLineIds === 'function' ? getReportLineIds() : Object.keys(LINES || {});
+  const hasManned100MinWait = reportLines.some(lk => {
     const w = waitMap[lk];
     if (!w || (Number(w.gapMin) || 0) < 100) return false;
     const st = typeof getStation === 'function' ? getStation(w.stId) : null;
     return !st || st.tier !== 'unmanned';
   });
-
-  // 駅（7パターン：条件を満たした候補からランダム選出、該当なし時は通常文）
-  const stationCandidates = [];
-  if ((srcStats.maxCrowd || 0) >= 99.9) {
-    stationCandidates.push({ avatar: 'station', sender: '駅', tone: 'warn', msg: 'ホームでお待ちのお客様の不満が高まり誘導で手一杯でした。' });
-  }
-  if (srcStats.usedMashuCut) {
-    stationCandidates.push({ avatar: 'station', sender: '駅', tone: 'warn', msg: '接続切った件で、お客様から怒られた……' });
-  }
-  if (srcStats.usedExtraStop) {
-    stationCandidates.push({ avatar: 'station', sender: '駅', tone: 'good', msg: '臨停させたり今日は機転が効くなぁ。' });
-  }
-  if (hasManned100MinWait) {
-    stationCandidates.push({ avatar: 'station', sender: '駅', tone: 'bad', msg: '「いつまで電車来ないの？」ってコッチが聞きたいよ' });
-  }
-  if (cancelCnt >= (isCont ? 12 : 3)) {
-    stationCandidates.push({ avatar: 'station', sender: '駅', tone: 'bad', msg: '運休多発でもう疲れました……' });
-  }
-  if (cumDelayInt >= (isCont ? 1500 : 400)) {
-    stationCandidates.push({ avatar: 'station', sender: '駅', tone: '', msg: '遅延案内が続きましたが大きな混乱は回避です。' });
-  }
-  if (stationCandidates.length > 0) {
-    depts.push(stationCandidates[Math.floor(Math.random() * stationCandidates.length)]);
-  } else {
-    depts.push({ avatar: 'station', sender: '駅', tone: '', msg: 'いつもの一日でした。' });
-  }
-
-  // 乗務員（6パターン：「貴重な睡眠時間が……」は夜20時以降の遅延のみ対象）
+  const tw = _UI_META.timeWindow || {};
+  const delaySplitMin = tw.delaySplitMin !== undefined ? tw.delaySplitMin : 20 * 60;
   const nightCumDelayInt = Math.round(
     srcStats.cumDelayAfter20 !== undefined
       ? srcStats.cumDelayAfter20
-      : (srcStats.cumDelayBefore20 === undefined && (runState.simMin || 0) >= 20 * 60 ? cumDelayInt : 0)
+      : (srcStats.cumDelayBefore20 === undefined && (runState.simMin || 0) >= delaySplitMin ? cumDelayInt : 0)
   );
-  if (isCont ? (cancelCnt >= 10 && cumDelayInt >= 5000) : (cancelCnt >= 3 && cumDelayInt >= 800)) {
-    depts.push({ avatar: 'crew', sender: '乗務員', tone: 'bad', msg: '今日の指令、ハズレだろ……' });
-  } else if (nightCumDelayInt >= (isCont ? 1500 : 450)) {
-    depts.push({ avatar: 'crew', sender: '乗務員', tone: 'bad', msg: '貴重な睡眠時間が……' });
-  } else if (isCont ? (cancelCnt >= 8 || cumDelayInt >= 4000) : (cancelCnt >= 2 || cumDelayInt >= 700)) {
-    depts.push({ avatar: 'crew', sender: '乗務員', tone: 'bad', msg: '「もう1本乗ってくれ」で何本乗ったんだよ' });
-  } else if (cumDelayInt >= (isCont ? 3000 : 600)) {
-    depts.push({ avatar: 'crew', sender: '乗務員', tone: 'warn', msg: '食事を取るタイミングがない……' });
-  } else if (cumDelayInt >= (isCont ? 1500 : 300)) {
-    depts.push({ avatar: 'crew', sender: '乗務員', tone: 'warn', msg: 'やっとトイレに行ける……' });
-  } else {
-    depts.push({ avatar: 'crew', sender: '乗務員', tone: '', msg: '今日もいつもの一日だった。' });
-  }
+  const ctx = { runState, srcStats, sysCounts, cancelCnt, cumDelayInt, fDelayInt, driftInt, isCont, hasManned100MinWait, nightCumDelayInt };
+  const defs = _UI_TEXTS.departmentReports;
+  if (!defs) return depts;
 
-  // 車両運用（6パターン：条件を満たした候補からランダム選出、該当なし時は通常文）
-  const fleetCandidates = [];
-  if (driftInt >= 8) {
-    fleetCandidates.push({ avatar: 'fleet', sender: '車両運用', tone: 'bad', msg: '車両運用は明朝も乱れそうです……' });
-  }
-  if (srcStats.usedKurie) {
-    fleetCandidates.push({ avatar: 'fleet', sender: '車両運用', tone: 'good', msg: '栗江折返しとは機転が効くな今日の指令は。' });
-  }
-  if (cancelCnt >= (isCont ? 5 : 2)) {
-    fleetCandidates.push({ avatar: 'fleet', sender: '車両運用', tone: 'warn', msg: '運休分の差し替え運用、車庫側で調整済みです。' });
-  }
-  if (driftInt >= 4 || (srcStats.turnbackCount || 0) >= 3) {
-    fleetCandidates.push({ avatar: 'fleet', sender: '車両運用', tone: 'warn', msg: '車両運用が少し混乱しています。' });
-  }
-  if (driftInt >= 1) {
-    fleetCandidates.push({ avatar: 'fleet', sender: '車両運用', tone: '', msg: 'この程度の運用ズレなら許容範囲' });
-  }
-  if (fleetCandidates.length > 0) {
-    depts.push(fleetCandidates[Math.floor(Math.random() * fleetCandidates.length)]);
-  } else {
-    depts.push({ avatar: 'fleet', sender: '車両運用', tone: '', msg: '平常通りの車両運用です。' });
-  }
-
-  // 保線（6パターン：終電遅延 <=15 / 16..29 / 30..59 / >=60）
-  if (fDelayInt >= 60) {
-    depts.push({ avatar: 'track', sender: '保線', tone: 'bad', msg: '今日の夜間作業は中止です……' });
-  } else if (fDelayInt >= 30) {
-    depts.push({ avatar: 'track', sender: '保線', tone: 'warn', msg: '終電遅れのため今夜の点検区間を縮小します。' });
-  } else if (fDelayInt >= 16) {
-    depts.push({ avatar: 'track', sender: '保線', tone: 'warn', msg: '終電が少し押しましたが点検作業は実施できます。' });
-  } else if ((sysCounts.line || 0) >= 1) {
-    depts.push({ avatar: 'track', sender: '保線', tone: 'warn', msg: '昼間トラブルが起きた箇所、再点検します' });
-  } else if (runState.mode === 'continuous' || runState.difficulty === 'cursed') {
-    depts.push({ avatar: 'track', sender: '保線', tone: '', msg: '終電の通過を確認、作業を開始します' });
-  } else {
-    depts.push({ avatar: 'track', sender: '保線', tone: '', msg: '今夜の作業は予定通り実施します' });
+  for (const key of ['station', 'crew', 'fleet', 'track']) {
+    const d = defs[key];
+    if (!d) continue;
+    const matched = (d.rules || []).filter(r => {
+      try { return !!r.when(ctx); } catch (e) { return false; }
+    });
+    if (d.mode === 'random') {
+      const picked = matched.length > 0
+        ? matched[Math.floor(Math.random() * matched.length)]
+        : d.fallback;
+      if (picked) depts.push({ avatar: d.avatar, sender: d.sender, tone: picked.tone || '', msg: picked.msg });
+    } else {
+      const picked = matched.length > 0 ? matched[0] : d.fallback;
+      if (picked) depts.push({ avatar: d.avatar, sender: d.sender, tone: picked.tone || '', msg: picked.msg });
+    }
   }
   return depts;
 }
@@ -1842,7 +2216,7 @@ function renderResultFromRunData(runData, { saveTrophies = true, playSe = false 
     src.scheduledEndMin !== undefined ? src.scheduledEndMin : getScheduledFinalArrivalMin()
   );
   const arrivalDelayMin = Math.max(0, actualEndDisplayMin - schedEndDisplayMin);
-  const finalDelayDisplayMin = Math.max(arrivalDelayMin, Math.round(srcStats.finalTrainDelay || 0));
+  const finalDelayDisplayMin = Math.max(arrivalDelayMin, Math.round(Number.isFinite(Number(srcStats.finalTrainDelay)) ? Number(srcStats.finalTrainDelay) : 0));
   const finishTimeEl = document.getElementById('res-finish-time');
   const finishDelayEl = document.getElementById('res-finish-delay');
   const finishSchedEl = document.getElementById('res-finish-sched');
@@ -1862,7 +2236,7 @@ function renderResultFromRunData(runData, { saveTrophies = true, playSe = false 
 
   // 1. 発生事象・運行記録（遅延分数なし・回数のみ淡々と表示）
   const sysCounts = getEventSystemCounts(srcEvCounts);
-  const cancelCnt = srcStats.cancelledCount || 0;
+  const cancelCnt = Number.isFinite(Number(srcStats.cancelledCount)) ? Math.max(0, Math.round(Number(srcStats.cancelledCount))) : 0;
   const resSysGridEl = document.getElementById('res-sys-counts');
   if (resSysGridEl) {
     const cells = [
@@ -1871,8 +2245,8 @@ function renderResultFromRunData(runData, { saveTrophies = true, playSe = false 
     ];
     resSysGridEl.innerHTML = cells.map(c => `
       <div class="res-sys-cell">
-        <span class="res-sys-lbl">${c.lbl}</span>
-        <span class="res-sys-val">${c.val}</span>
+        <span class="res-sys-lbl">${escapeHtml(String(c.lbl))}</span>
+        <span class="res-sys-val">${escapeHtml(String(c.val))}</span>
       </div>
     `).join('');
   }
@@ -1919,9 +2293,14 @@ function renderResultFromRunData(runData, { saveTrophies = true, playSe = false 
       const dirLabel = w.dir === 'up' ? '上り' : '下り';
       return `${lineLabel} <strong>${escapeHtml(stLabel)}（${dirLabel}）${Math.round(Number(w.gapMin) || 0)}分</strong>`;
     };
-    const hasAny = (waitMap.main && Number(waitMap.main.gapMin) > 0) || (waitMap.tsuka && Number(waitMap.tsuka.gapMin) > 0);
+    const reportLines = typeof getReportLineIds === 'function' ? getReportLineIds() : Object.keys(LINES || {});
+    const lineLabels = _UI_META.reportLineLabels || {};
+    const hasAny = reportLines.some(lid => waitMap[lid] && Number(waitMap[lid].gapMin) > 0);
     resWaitEl.innerHTML = hasAny
-      ? `<div class="res-wait-title">最長無発着</div><div class="res-wait-line">${fmtPart('本線', waitMap.main)}</div><div class="res-wait-line">${fmtPart('津家線', waitMap.tsuka)}</div>`
+      ? `<div class="res-wait-title">最長無発着</div>` + reportLines.map(lid => {
+          const lbl = lineLabels[lid] || (LINES[lid] && LINES[lid].name) || lid;
+          return `<div class="res-wait-line">${fmtPart(lbl, waitMap[lid])}</div>`;
+        }).join('')
       : '最長無発着：記録なし（遅延+11分以上の空白なし）';
   }
 
@@ -1997,17 +2376,21 @@ function renderResultFromRunData(runData, { saveTrophies = true, playSe = false 
 function buildResultShareText() {
   const d = lastResultShareData;
   if (!d) return '';
-  const dinnerText = d.dinnerBusy ? '夕食を取る暇もありませんでした。' : '夕食は普通に取れました。';
+  const sh = _UI_META.share || {};
+  const title = sh.title || _UI_META.title || '';
+  const dinnerText = d.dinnerBusy
+    ? (sh.dinnerBusyText || '夕食を取る暇もありませんでした。')
+    : (sh.dinnerNormalText || '夕食は普通に取れました。');
   const lines = [
-    `【江西指令】${d.trophyName}`,
+    `【${title}】${d.trophyName}`,
     `${d.modeLabel}　${d.diffLabel}　${d.freightLabel}　${d.finishTimeStr}業務終了`,
     `支障${d.totalEvents}回・ウヤ${d.cancelled}本。${dinnerText}`,
   ];
   if (Array.isArray(d.newTrophyNames) && d.newTrophyNames.length > 0) {
     lines.push(`新規称号: ${d.newTrophyNames.join('／')}`);
   }
-  lines.push('https://seasideexp.github.io/casual-dia-command/');
-  lines.push('#casual_dia_command');
+  if (sh.url) lines.push(sh.url);
+  if (sh.hashtag) lines.push(sh.hashtag);
   return lines.join('\n');
 }
 
@@ -2117,6 +2500,7 @@ function openAboutModal() {
   pauseForUtilityModalIfFirst();
   const verEl = document.getElementById('about-version');
   if (verEl && typeof APP_VERSION !== 'undefined') verEl.textContent = APP_VERSION;
+  applyDispatcherProfileToUi();
   document.getElementById('modal-about')?.classList.add('show');
   playSe('ui', 'click');
 }
@@ -2156,73 +2540,94 @@ function renderPassengerRouteMap() {
   const host = document.getElementById('rm-map-canvas');
   if (!host || !LINES || !STATIONS_BY_ID) return;
   if (host.firstChild !== null) return;
+  const scNet = (_UI_SC && _UI_SC.network) || {};
+  const rm = scNet.routeMap;
+  if (!rm || !LINES[rm.mainLineId]) return;
 
-  const mainIds = LINES.main.stations;
-  const branchIds = LINES.tsuka.stations.slice(1); // 栗江を除く支線10駅
-  const startX = 152;
-  const stepX = 37.5;
+  const mainIds = LINES[rm.mainLineId].stations;
+  const startX = rm.startX;
+  const stepX = rm.stepX;
   const xOfMain = (i) => +(startX + i * stepX).toFixed(1);
+  const yRap = rm.rapidY;
+  const yLoc = rm.localY;
+  const cRap = TRAIN_TYPES.rapid ? TRAIN_TYPES.rapid.color : '#ef4444';
+  const cLoc = TRAIN_TYPES.local ? TRAIN_TYPES.local.color : '#0284c7';
+  const emphasisSet = new Set(Array.isArray(rm.emphasisStations) ? rm.emphasisStations : []);
 
-  const kurieIdx = mainIds.indexOf('kurie');
-  const xKurie = xOfMain(kurieIdx);
-  const yBranch = 90;
-  const yKurieTsuka = 152;
-  const yRap = 178;
-  const yLoc = 204;
-
-  const cRap = TRAIN_TYPES.rapid.color;
-  const cLoc = TRAIN_TYPES.local.color;
-  const cBr = LINES.tsuka.trainColor || '#059669';
-
-  const branchStartX = 466;
+  const br = rm.branch && LINES[rm.branch.lineId] ? rm.branch : null;
+  const branchIds = br ? LINES[br.lineId].stations.slice(1) : [];
+  const cBr = br ? (LINES[br.lineId].trainColor || '#059669') : '#059669';
+  const joinStId = br ? br.joinStationId : null;
+  const joinIdx = joinStId ? mainIds.indexOf(joinStId) : -1;
+  const xJoin = joinIdx >= 0 ? xOfMain(joinIdx) : 0;
+  const yBranch = br ? br.y : 90;
+  const yJoin = br ? br.joinY : 152;
+  const branchStartX = br ? br.startX : 0;
   const branchEndX = xOfMain(mainIds.length - 1);
   const branchStep = (branchEndX - branchStartX) / Math.max(1, branchIds.length - 1);
   const xOfBranch = (j) => +(branchStartX + j * branchStep).toFixed(1);
+  const keyBranchSet = new Set(br && Array.isArray(br.keyStations) ? br.keyStations : []);
+  const nameStartY = rm.stationNameStartY !== undefined ? rm.stationNameStartY : 228;
 
   const parts = [];
-  parts.push('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 298" role="img" aria-label="江西エリア 旅客案内路線図">');
-  parts.push('<rect x="0" y="0" width="920" height="298" fill="#ffffff"/>');
+  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${rm.width} ${rm.height}" role="img" aria-label="${escapeHtml(rm.ariaLabel || '')}">`);
+  parts.push(`<rect x="0" y="0" width="${rm.width}" height="${rm.height}" fill="#ffffff"/>`);
 
-  // 他エリア直通案内（洛条左側・快速のみ）
-  parts.push(`<line x1="114" y1="${yRap}" x2="${xOfMain(0)}" y2="${yRap}" stroke="${cRap}" stroke-width="4.5"/>`);
-  parts.push(`<polygon points="105,${yRap} 116,${yRap - 5} 116,${yRap + 5}" fill="${cRap}"/>`);
-  parts.push(`<text x="100" y="${yRap - 1}" text-anchor="end" font-size="9" font-weight="800" fill="#475569">姫市・西朱石・</text>`);
-  parts.push(`<text x="100" y="${yRap + 10}" text-anchor="end" font-size="9" font-weight="800" fill="#475569">未来川・忠州赤河 方面</text>`);
+  // 他エリア直通案内
+  if (rm.externalArrow) {
+    const ea = rm.externalArrow;
+    parts.push(`<line x1="${ea.x1}" y1="${yRap}" x2="${xOfMain(0)}" y2="${yRap}" stroke="${cRap}" stroke-width="4.5"/>`);
+    parts.push(`<polygon points="${ea.polyPoints[0]},${yRap} ${ea.polyPoints[1]},${yRap - 5} ${ea.polyPoints[1]},${yRap + 5}" fill="${cRap}"/>`);
+    (ea.lines || []).forEach((ln, idx) => {
+      const ly = idx === 0 ? (yRap - 1) : (yRap + 10 + (idx - 1) * 11);
+      parts.push(`<text x="${ea.textX}" y="${ly}" text-anchor="end" font-size="9" font-weight="800" fill="#475569">${ln}</text>`);
+    });
+  }
 
   // 路線名見出しラベル
-  parts.push(`<rect x="142" y="138" width="52" height="20" rx="4" fill="#0f172a"/>`);
-  parts.push(`<text x="168" y="152" text-anchor="middle" font-size="11" font-weight="900" fill="#ffffff">本線</text>`);
-
-  parts.push(`<rect x="282" y="70" width="60" height="20" rx="4" fill="${cBr}"/>`);
-  parts.push(`<text x="312" y="84" text-anchor="middle" font-size="11" font-weight="900" fill="#ffffff">津家線</text>`);
-  parts.push(`<text x="342" y="106" text-anchor="end" font-size="9.5" font-weight="800" fill="#047857">全駅停車／一部列車は本線直通</text>`);
+  if (rm.mainBadge) {
+    const mb = rm.mainBadge;
+    parts.push(`<rect x="${mb.x}" y="${mb.y}" width="${mb.w}" height="${mb.h}" rx="4" fill="${mb.fill}"/>`);
+    parts.push(`<text x="${mb.x + mb.w / 2}" y="${mb.y + mb.h - 6}" text-anchor="middle" font-size="11" font-weight="900" fill="#ffffff">${mb.label}</text>`);
+  }
+  if (br && br.badge) {
+    const bb = br.badge;
+    parts.push(`<rect x="${bb.x}" y="${bb.y}" width="${bb.w}" height="${bb.h}" rx="4" fill="${cBr}"/>`);
+    parts.push(`<text x="${bb.x + bb.w / 2}" y="${bb.y + bb.h - 6}" text-anchor="middle" font-size="11" font-weight="900" fill="#ffffff">${bb.label}</text>`);
+  }
+  if (br && br.note) {
+    parts.push(`<text x="${br.note.x}" y="${br.note.y}" text-anchor="end" font-size="9.5" font-weight="800" fill="${br.note.fill}">${br.note.text}</text>`);
+  }
 
   // 幹線トラック（快速・各停のみ・特急非表示）
   const xEnd = xOfMain(mainIds.length - 1);
   parts.push(`<line x1="${xOfMain(0)}" y1="${yRap}" x2="${xEnd}" y2="${yRap}" stroke="${cRap}" stroke-width="5" stroke-linecap="round"/>`);
   parts.push(`<line x1="${xOfMain(0)}" y1="${yLoc}" x2="${xEnd}" y2="${yLoc}" stroke="${cLoc}" stroke-width="5" stroke-linecap="round"/>`);
 
-  // 津家線分岐トラック（栗江〜津家）
-  parts.push(`<path d="M ${xKurie} ${yKurieTsuka} L ${xKurie} 116 Q ${xKurie} ${yBranch} ${xKurie + 26} ${yBranch} L ${branchEndX} ${yBranch}" fill="none" stroke="${cBr}" stroke-width="5" stroke-linecap="round"/>`);
+  // 支線分岐トラック
+  if (br && joinIdx >= 0) {
+    const rad = br.curveRadius || 26;
+    parts.push(`<path d="M ${xJoin} ${yJoin} L ${xJoin} ${yBranch + rad} Q ${xJoin} ${yBranch} ${xJoin + rad} ${yBranch} L ${branchEndX} ${yBranch}" fill="none" stroke="${cBr}" stroke-width="5" stroke-linecap="round"/>`);
+  }
 
-  // 本線 20駅の停車丸・カプセル・縦書き駅名
+  // 本線駅の停車丸・カプセル・縦書き駅名
   mainIds.forEach((stId, i) => {
     const st = STATIONS_BY_ID[stId];
     if (!st) return;
     const x = xOfMain(i);
     const stops = st.stopClasses || [];
     const hasRap = stops.includes('rapid');
-    const isHub = stId === 'kurie';
-    const isMajor = st.tier === 'major' || stId === 'mashu';
+    const isHub = !!(br && stId === joinStId);
+    const isMajor = st.tier === 'major' || emphasisSet.has(stId);
 
     if (hasRap || isHub) {
-      const topY = isHub ? yKurieTsuka - 7 : yRap - 7;
+      const topY = isHub ? yJoin - 7 : yRap - 7;
       const botY = yLoc + 7;
       parts.push(`<rect x="${x - 7}" y="${topY}" width="14" height="${botY - topY}" rx="7" fill="#ffffff" stroke="${isHub ? cBr : '#94a3b8'}" stroke-width="${isHub ? 2 : 1.3}"/>`);
     }
 
     if (isHub) {
-      parts.push(`<circle cx="${x}" cy="${yKurieTsuka}" r="4.8" fill="#ffffff" stroke="${cBr}" stroke-width="2.5"/>`);
+      parts.push(`<circle cx="${x}" cy="${yJoin}" r="4.8" fill="#ffffff" stroke="${cBr}" stroke-width="2.5"/>`);
     }
     if (hasRap) {
       parts.push(`<circle cx="${x}" cy="${yRap}" r="4.8" fill="#ffffff" stroke="${cRap}" stroke-width="2.5"/>`);
@@ -2235,22 +2640,22 @@ function renderPassengerRouteMap() {
     const nameWt = isMajor ? '900' : (hasRap ? '800' : '600');
     const nameSz = isMajor ? '12.5' : '11.5';
     chars.forEach((ch, ci) => {
-      parts.push(`<text x="${x}" y="${228 + ci * 14.5}" text-anchor="middle" font-size="${nameSz}" font-weight="${nameWt}" fill="${nameCol}">${ch}</text>`);
+      parts.push(`<text x="${x}" y="${nameStartY + ci * 14.5}" text-anchor="middle" font-size="${nameSz}" font-weight="${nameWt}" fill="${nameCol}">${ch}</text>`);
     });
-    if (stId === 'kurie') {
-      const ty = 228 + chars.length * 14.5 + 2;
-      if (ty <= 290) {
-        parts.push(`<text x="${x}" y="${ty}" text-anchor="middle" font-size="8.5" font-weight="800" fill="${cBr}">のりかえ</text>`);
+    if (isHub && br.transferLabel) {
+      const ty = nameStartY + chars.length * 14.5 + 2;
+      if (ty <= rm.height - 8) {
+        parts.push(`<text x="${x}" y="${ty}" text-anchor="middle" font-size="8.5" font-weight="800" fill="${cBr}">${br.transferLabel}</text>`);
       }
     }
   });
 
-  // 津家線 10駅の停車丸・上側縦書き駅名
+  // 支線駅の停車丸・上側縦書き駅名
   branchIds.forEach((stId, j) => {
     const st = STATIONS_BY_ID[stId];
     if (!st) return;
     const x = xOfBranch(j);
-    const isKeyBranch = stId === 'nanzuiguchi' || stId === 'tsuka';
+    const isKeyBranch = keyBranchSet.has(stId);
     parts.push(`<circle cx="${x}" cy="${yBranch}" r="4.8" fill="#ffffff" stroke="${cBr}" stroke-width="2.5"/>`);
 
     const chars = Array.from(st.name);
@@ -2470,35 +2875,7 @@ function closeHelp() {
 function renderHelpGuideBody() {
   const body = document.getElementById('help-body');
   if (!body || body.firstChild !== null) return;
-  body.innerHTML = `
-    <div class="help-item"><h4>あそびかた</h4>トラブルで乱れたダイヤを整理して、終電まで安全に運行をつなぎます。画面右下のレバーで、いつでも速度変更や一時停止ができます。タイトル画面で貨物列車の有無を選ぶことでも難易度を調整できます。</div>
-    <div class="help-item"><h4>運行判断（「別窓」と「おまかせ」）</h4>遅れや列車どうしの接近が起きると自動で止まり、次の対応を選べます（別窓が出ている間も速度レバー操作や「全体を見る」が可能です）。<br>
-      ・<strong>接続待ち</strong>：遅れている相手列車を待ってから発車します。<br>
-      ・<strong>臨時待避</strong>：各停を待避線へ入れ、後ろの快速・特急を先に通します。<br>
-      ・<strong>間隔調整</strong>：団子運転を防ぐため、各停を発車まで少し待たせます。<br>
-      ・<strong>経路変更</strong>：複々線の列車線で快速・特急が止まった時、後続を渡り線で電車線へ逃がします。<br>
-      ・<strong>臨時停車</strong>：前が開きすぎた時、通過駅に快速を止めます。<br>
-      ・<strong>打ち切り折返し</strong>：大きく遅れた列車を途中の駅で折り返させます（終電は対象外）。<br>
-      ・<strong>区間運転</strong>：全線不通時、折返し設備（女土中線・栗江引き上げ線・草南）で動かせる区間のみ折り返し運転します。女土中線に待避中の上り旅客列車がいれば即時折返しを優先し、塞がり中は斗々川で8分抑止のうえ1件まで予約できます。馬東〜舞原不通時は栗江の下り各停を優先します（特急栗江行の到着見込みは予約扱い）。<br>
-      ※ 列車が混み合う場面では「おまかせ」で自動整理もできます。</div>
-    <div class="help-item"><h4>不満度バーと自動抑止</h4>駅名の下のバーは、列車を待つお客様の<strong>不満度</strong>です。電車が着くとゼロになりますが、予定より間隔が空くと赤く伸びます。また先でトラブルがあると手前の駅で赤い「<strong>抑止！</strong>」が出て自動で出発を見合わせます。</div>
-    <div class="help-item"><h4>路線・列車と「時刻表・路線図」</h4>下3段が<strong>本線</strong>（洛条〜舞原）、最上段が全線単線の<strong>津家線</strong>（栗江〜津家）です。<br>
-      ・<strong>橙=特急 / 赤=快速 / 青=各停 / 緑=津家線・直通 / 灰=回送・貨物</strong>（回送・貨物にお客様は乗りません）。<br>
-      ・<strong>迂回特急（橙「迂」）</strong>：ガッツリモード（「平和な一日」除く）で他線が強風見合わせになった日に限り、洛条〜舞原間をノンストップ通過運転します（乗降・需要なし／確定後のみ時刻表に「迂」と通過時刻で表示）。<br>
-      駅の停車パターンや発車時刻は「時刻表・路線図」から確認できます。</div>
-    <div class="help-item"><h4>主な駅の設備</h4>
-      ・<strong>洛条〜栗江</strong>：内側線（電車線・各停）と外側線（列車線・快速/特急/回送/貨物）に分かれる複々線です（支線直通の下りは列車線、上りは栗江発車後に列車線→電車線へ転線）。栗江では引き上げ線を使った下り折返しと支線接続を行います。津家線直通の下り列車は、支線側が支障で進めない時は1列車だけ接続線（合流単線手前）へ退避待機して本線の番線を空けます（対向列車は栗江へ進入可）。<br>
-      ・<strong>馬洲</strong>：車庫があり、待避や下り／上り各停の打ち切りができます。<br>
-      ・<strong>女土</strong>：上りの待避と大幅遅延時の打ち切りができる中線があります。<br>
-      ・<strong>舞原・津家線</strong>：終点2面4線の舞原、途中の6駅ですれ違いを行う津家線があります。</div>
-    <div class="help-item"><h4>貨物列車について</h4>
-      ・<strong>待避設備</strong>：<strong>赤線</strong>（是非・本岸寺・栗江・馬洲・鶴翼市下り・彦江中線）は貨物専用、<strong>青線</strong>（鶴翼市上り・斗々川下り・河師中線）は貨客両用待避線です。他の旅客待避線には原則として入れません。<br>
-      ・<strong>運休と遅延</strong>：難易度「平和」「普通」では一部列車が運休します。また貨物列車の遅延は旅客積算遅延とは別枠で表示されます。<br>
-      ・<strong>貨物列車の抑止解除</strong>：全線抑止が発生すると貨物列車は至近の待避線等へ収容され（「貨物列車抑止」として記録）、抑止解消の10分後から「個別選択」または「おまかせ」で抑止解除を指示できます（本線上抑止は事象解消とともに自動解除）。</div>
-    <div class="help-item"><h4>魔の一日の天候変化</h4>ガッツリモード・難易度「魔の一日」では、18%の確率で窓の背景が雷雨となり、通常より遅延やトラブルが発生しやすくなります。</div>
-    <div class="help-item"><h4>おわったあと（業務日報・称号図鑑・リプレイ）</h4>勤務終了後は結果画面とリプレイで運行を振り返れます。プレイ記録や獲得した称号は「業務日報・称号図鑑」に残ります。称号の新規解放は1回の勤務につき最大3個までです（獲得済み称号と完走の基本称号は枠を消費しません）。</div>
-    <div class="help-item">このゲームにおいて、人身事故や脱線事故は発生しません。</div>
-  `;
+  body.innerHTML = _UI_TEXTS.helpGuideHtml || '';
 }
 
 function openReportModal(tab = 'report') {
@@ -2660,10 +3037,14 @@ function switchReportTab(tab) {
         </div>
       `;
     };
+    const reportLines = typeof getReportLineIds === 'function' ? getReportLineIds() : Object.keys(LINES || {});
+    const lineLabels = _UI_META.reportLineLabels || {};
     const waitRankSectionHtml = `
       <div class="report-wait-cols">
-        ${buildLineWaitRanking('main', '最も電車が来なかった時間（本線）')}
-        ${buildLineWaitRanking('tsuka', '最も電車が来なかった時間（津家線）')}
+        ${reportLines.map(lid => {
+          const lbl = lineLabels[lid] || (LINES[lid] && LINES[lid].name) || lid;
+          return buildLineWaitRanking(lid, `最も電車が来なかった時間（${lbl}）`);
+        }).join('')}
       </div>
     `;
 
@@ -2967,6 +3348,7 @@ function renderReplayAtCursor(preBracket = null) {
     sysCounts: view.sysCounts,
     cancelledCount: view.cancelledCount || 0,
     freightDelay: data.freightEnabled ? (view.freightDelay || 0) : null,
+    freightEnabled: !!data.freightEnabled,
     isThunder: !!data.isCursedEx,
   });
 
@@ -3016,7 +3398,7 @@ function renderReplayAtCursor(preBracket = null) {
       if (!nextBtn.classList.contains('is-hidden')) {
         const listEl = nextBtn.parentElement;
         if (listEl) {
-          const itemTop = nextBtn.offsetTop;
+          const itemTop = nextBtn.offsetTop - listEl.offsetTop;
           const itemBottom = itemTop + nextBtn.offsetHeight;
           const viewTop = listEl.scrollTop;
           const viewBottom = viewTop + listEl.clientHeight;
@@ -3196,7 +3578,9 @@ function ensureReplayBoardZoomHooks() {
 
   boardArea.addEventListener('pointerdown', (ev) => {
     if (!isActiveReplayBoard(ev)) return;
+    if (replayDragPan) return;
     if (ev.button !== undefined && ev.button !== 0) return;
+    if (typeof cancelSvgViewBoxAnim === 'function') cancelSvgViewBoxAnim();
     if (replayZoomMode === 'idle') return;
     replayDragPan = {
       pointerId: ev.pointerId,
@@ -3238,7 +3622,7 @@ function ensureReplayBoardZoomHooks() {
     if (typeof boardArea.releasePointerCapture === 'function') {
       try { boardArea.releasePointerCapture(ev.pointerId); } catch (e) {}
     }
-    if (!wasMoved && isActiveReplayBoard(ev) && (replayZoomMode === 'pick' || replayZoomMode === 'zoomed')) {
+    if (ev.type === 'pointerup' && !wasMoved && isActiveReplayBoard(ev) && (replayZoomMode === 'pick' || replayZoomMode === 'zoomed')) {
       const curW = (replayZoomMode === 'zoomed' && typeof currentViewBox !== 'undefined' && currentViewBox[2] < BOARD_CONFIG.width - 20)
         ? currentViewBox[2] : 360;
       const curH = (replayZoomMode === 'zoomed' && typeof currentViewBox !== 'undefined' && currentViewBox[3] < BOARD_CONFIG.height - 20)
@@ -3252,6 +3636,7 @@ function ensureReplayBoardZoomHooks() {
   boardArea.addEventListener('wheel', (ev) => {
     if (!isActiveReplayBoard(ev)) return;
     ev.preventDefault();
+    if (typeof cancelSvgViewBoxAnim === 'function') cancelSvgViewBoxAnim();
     if (typeof clientToSvgCoords !== 'function' || typeof setSvgViewBoxImmediate !== 'function') return;
     const factor = ev.deltaY < 0 ? 0.84 : 1.19;
     const vb = (typeof currentViewBox !== 'undefined' && currentViewBox) ? currentViewBox : BOARD_CONFIG.defaultViewBox;
@@ -3286,7 +3671,9 @@ function openReplayMode() {
   }
   dismissDecisionModal();
   closeAllModals();
+  if (typeof resetLiveZoom === 'function') resetLiveZoom(false);
   document.getElementById('app').classList.add('is-replay');
+  syncLiveZoomUi();
   syncBgmDuckState();
   if (typeof playBgmForState === 'function') {
     playBgmForState('replay', lastCompletedReplay.difficulty, { fadeOutSec: 0.45, fadeInSec: 0.35 });
@@ -3323,6 +3710,7 @@ function exitReplayMode(showResult = true) {
   resetReplayZoomState(false);
   const appEl = document.getElementById('app');
   if (appEl) appEl.classList.remove('is-replay');
+  syncLiveZoomUi();
   syncBgmDuckState();
   if (showResult && lastCompletedReplay) {
     if (typeof playBgmForState === 'function') {
@@ -3376,14 +3764,28 @@ function serializeReplayPayload(replayData) {
   }
   const frames = replayData.frames;
   const lastFrameSim = frames[frames.length - 1].simMin;
+  const replayFmt = _UI_META.replayFormat || 'dia_replay';
+  // 追加準備工事（保存データの版管理）: 旧リプレイに schemaVersion / endReason が無くても安全に読込
+  const replaySchemaVer = typeof getStorageSchemaVersion === 'function' ? getStorageSchemaVersion('replay') : 1;
   return JSON.stringify({
-    format: 'kosei_replay',
+    format: replayFmt,
     formatVersion: 1,
+    schemaVersion: replaySchemaVer,
     appVersion: typeof APP_VERSION !== 'undefined' ? APP_VERSION : 'unknown',
     exportedAt: new Date().toISOString(),
     replay: {
       mode: replayData.mode || 'split',
       difficulty: replayData.difficulty || 'normal',
+      dispatcherId: typeof getDispatcherConfig === 'function' ? getDispatcherConfig(replayData.dispatcherId).id : undefined,
+      dayIndex: Math.max(1, Math.floor(Number(replayData.dayIndex) || 1)),
+      shiftDay: Math.max(1, Math.floor(Number(replayData.shiftDay || replayData.dayIndex) || 1)),
+      serviceDay: Math.max(1, Math.floor(Number(replayData.serviceDay || replayData.dayIndex) || 1)),
+      startWeekday: (typeof replayData.startWeekday === 'string' && replayData.startWeekday.length > 0) ? replayData.startWeekday : null,
+      weekday: (typeof replayData.weekday === 'string' && replayData.weekday.length > 0) ? replayData.weekday : null,
+      dayKind: (typeof replayData.dayKind === 'string' && replayData.dayKind.length > 0) ? replayData.dayKind : 'normal',
+      totalDays: Math.max(1, Math.floor(Number(replayData.totalDays) || 1)),
+      displayTrainNo: (typeof replayData.displayTrainNo === 'string' && replayData.displayTrainNo.length > 0) ? replayData.displayTrainNo : null,
+      endReason: typeof replayData.endReason === 'string' ? replayData.endReason : null,
       freightEnabled: replayData.freightEnabled !== undefined ? !!replayData.freightEnabled : undefined,
       isCursedEx: !!replayData.isCursedEx,
       cumDelay: replayData.cumDelay || 0,
@@ -3423,20 +3825,64 @@ async function parseReplayBytes(arrayBuffer) {
       throw new Error('お使いのブラウザは gzip 展開に対応していません');
     }
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const buf = await new Response(stream).arrayBuffer();
-    if (buf.byteLength > MAX_REPLAY_BYTES) {
-      throw new Error('展開後のリプレイデータが大きすぎます');
+    const reader = stream.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunkLen = value ? value.byteLength : 0;
+        totalBytes += chunkLen;
+        if (totalBytes > MAX_REPLAY_BYTES) {
+          try { await reader.cancel(); } catch (e) {}
+          throw new Error('展開後のリプレイデータが大きすぎます');
+        }
+        if (chunkLen > 0) chunks.push(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (e) {}
     }
-    jsonText = new TextDecoder('utf-8').decode(buf);
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    jsonText = new TextDecoder('utf-8').decode(merged);
   } else {
     jsonText = new TextDecoder('utf-8').decode(bytes);
   }
 
   const parsed = JSON.parse(jsonText);
-  const rep = (parsed && parsed.format === 'kosei_replay' && parsed.replay) ? parsed.replay : parsed;
+  const replayFmt = _UI_META.replayFormat || 'dia_replay';
+  const rep = (parsed && parsed.format === replayFmt && parsed.replay) ? parsed.replay : parsed;
   if (!rep || !Array.isArray(rep.frames) || rep.frames.length === 0) {
     throw new Error('有効なリプレイフレームが含まれていません');
   }
+  const safeColor = (v, fallback) => {
+    if (typeof v !== 'string') return fallback;
+    const s = v.trim();
+    if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
+    if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(\s*,\s*(0|1|0?\.\d+))?\s*\)$/.test(s)) return s;
+    return fallback;
+  };
+  const safeNumMap = (obj) => {
+    const out = {};
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+    for (const k of Object.keys(obj)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      const n = Number(obj[k]);
+      if (Number.isFinite(n)) out[k] = n;
+    }
+    return out;
+  };
+  const safeBoolOrNull = (v) => (v === undefined || v === null) ? null : !!v;
+  const safeFinNum = (v, fallback = 0) => {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return fallback;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
   const validFrames = [];
   for (let i = 0; i < rep.frames.length; i++) {
     const f = rep.frames[i];
@@ -3452,19 +3898,27 @@ async function parseReplayBytes(arrayBuffer) {
       const ty = Number(tr.y);
       if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
       safeTrains.push({
-        ...tr,
-        id: Number(tr.id) || 0,
+        id: safeFinNum(tr.id, 0),
         x: tx,
         y: ty,
-        delay: Number.isFinite(Number(tr.delay)) ? Number(tr.delay) : 0,
+        forceRight: safeBoolOrNull(tr.forceRight),
+        isRight: !!tr.isRight,
+        isJunctionWarp: !!tr.isJunctionWarp,
+        isPocket: !!tr.isPocket,
+        isSpecial: !!tr.isSpecial,
+        isExtra: !!tr.isExtra,
+        isDecisionTarget: !!tr.isDecisionTarget,
+        isDecisionDimmed: !!tr.isDecisionDimmed,
+        delay: safeFinNum(tr.delay, 0),
         shortName: String(tr.shortName || ''),
         dest: String(tr.dest || ''),
-        badgeFill: String(tr.badgeFill || '#0284c7'),
+        badgeFill: safeColor(tr.badgeFill, '#0284c7'),
         bubble: (tr.bubble && typeof tr.bubble === 'object')
           ? {
               text: String(tr.bubble.text || ''),
-              color: String(tr.bubble.color || '#475569'),
+              color: safeColor(tr.bubble.color, '#475569'),
               compact: !!tr.bubble.compact,
+              blink: !!tr.bubble.blink,
             }
           : null,
       });
@@ -3473,13 +3927,60 @@ async function parseReplayBytes(arrayBuffer) {
       ? f.disruptions
           .filter(d => d && typeof d === 'object')
           .map(d => ({
-            ...d,
+            status: typeof d.status === 'string' ? d.status : '',
             label: String(d.label || ''),
             warningLabel: String(d.warningLabel || ''),
-            stationIds: Array.isArray(d.stationIds) ? d.stationIds.map(s => String(s || '')) : [],
+            timeMult: Number.isFinite(Number(d.timeMult)) ? Number(d.timeMult) : 1,
+            effectMode: typeof d.effectMode === 'string' ? d.effectMode : 'halt',
+            stationIds: Array.isArray(d.stationIds) ? d.stationIds.filter(s => typeof s === 'string') : null,
+            fromSt: typeof d.fromSt === 'string' ? d.fromSt : null,
+            toSt: typeof d.toSt === 'string' ? d.toSt : null,
           }))
       : [];
-    validFrames.push({ ...f, orderMin, simMin, trains: safeTrains, disruptions: safeDisruptions });
+    const safeSingleBlocks = Array.isArray(f.activeSingleBlocks)
+      ? f.activeSingleBlocks.map(v => Number(v)).filter(v => Number.isInteger(v) && v >= 0)
+      : [];
+    const safePockets = Array.isArray(f.activePockets)
+      ? f.activePockets
+          .filter(pts => Array.isArray(pts) && pts.length > 1)
+          .map(pts => pts
+            .filter(p => Array.isArray(p) && p.length >= 2)
+            .map(p => [Number(p[0]), Number(p[1])])
+            .filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1])))
+          .filter(pts => pts.length > 1)
+      : [];
+    const safeJunctions = Array.isArray(f.activeJunctions)
+      ? f.activeJunctions
+          .filter(jn => jn && typeof jn === 'object' && typeof jn.junctionId === 'string' && (jn.dir === 'up' || jn.dir === 'down'))
+          .map(jn => ({ junctionId: jn.junctionId, dir: jn.dir }))
+      : [];
+    const safeSidings = Array.isArray(f.activeSidings)
+      ? f.activeSidings
+          .filter(s => s && typeof s === 'object' && typeof s.stId === 'string' && (s.dir === 'up' || s.dir === 'down'))
+          .map(s => ({ stId: s.stId, dir: s.dir, role: typeof s.role === 'string' ? s.role : 'siding' }))
+      : [];
+    const safeQuadCrossovers = Array.isArray(f.activeQuadCrossovers)
+      ? f.activeQuadCrossovers.filter(id => typeof id === 'string')
+      : [];
+    validFrames.push({
+      orderMin,
+      simMin,
+      phaseIdx: Number.isInteger(Number(f.phaseIdx)) ? Number(f.phaseIdx) : 0,
+      cumDelay: safeFinNum(f.cumDelay, 0),
+      freightDelay: safeFinNum(f.freightDelay, 0),
+      sysCounts: safeNumMap(f.sysCounts),
+      cancelledCount: Math.max(0, Math.round(safeFinNum(f.cancelledCount, 0))),
+      crowds: safeNumMap(f.crowds),
+      depotWaitCounts: safeNumMap(f.depotWaitCounts),
+      focusSt: typeof f.focusSt === 'string' ? f.focusSt : null,
+      activeSingleBlocks: safeSingleBlocks,
+      activePockets: safePockets,
+      activeJunctions: safeJunctions,
+      activeSidings: safeSidings,
+      activeQuadCrossovers: safeQuadCrossovers,
+      trains: safeTrains,
+      disruptions: safeDisruptions,
+    });
   }
   if (validFrames.length === 0) {
     throw new Error('リプレイフレームの形式が不正です');
@@ -3511,9 +4012,52 @@ async function parseReplayBytes(arrayBuffer) {
         .sort((a, b) => a.orderMin - b.orderMin)
     : [];
 
+  const rawStats = (rep.stats && typeof rep.stats === 'object' && !Array.isArray(rep.stats)) ? rep.stats : {};
+  const safeStats = {
+    cancelledCount: Math.max(0, Math.round(safeFinNum(rawStats.cancelledCount, 0))),
+    finalTrainDelay: Math.max(0, safeFinNum(rawStats.finalTrainDelay, 0)),
+    maxCrowd: Math.max(0, safeFinNum(rawStats.maxCrowd, 0)),
+    turnbackCount: Math.max(0, Math.round(safeFinNum(rawStats.turnbackCount, 0))),
+    sectionOpCount: Math.max(0, Math.round(safeFinNum(rawStats.sectionOpCount, 0))),
+    passingCount: Math.max(0, Math.round(safeFinNum(rawStats.passingCount, 0))),
+    connWaitCount: Math.max(0, Math.round(safeFinNum(rawStats.connWaitCount, 0))),
+    headwayCount: Math.max(0, Math.round(safeFinNum(rawStats.headwayCount, 0))),
+    extraStopCount: Math.max(0, Math.round(safeFinNum(rawStats.extraStopCount, 0))),
+    rerouteCount: Math.max(0, Math.round(safeFinNum(rawStats.rerouteCount, 0))),
+    freightHoldCount: Math.max(0, Math.round(safeFinNum(rawStats.freightHoldCount, 0))),
+    mashuTurnbackCount: rawStats.mashuTurnbackCount !== undefined ? Math.max(0, Math.round(safeFinNum(rawStats.mashuTurnbackCount, 0))) : undefined,
+    junctionWaitCount: Math.max(0, Math.round(safeFinNum(rawStats.junctionWaitCount, 0))),
+    usedKurie: !!rawStats.usedKurie,
+    eventCounts: safeNumMap(rawStats.eventCounts),
+  };
+  for (const k of Object.keys(rawStats)) {
+    if (Object.prototype.hasOwnProperty.call(safeStats, k)) continue;
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const v = rawStats[k];
+    if (typeof v === 'boolean') safeStats[k] = v;
+    else if (typeof v === 'number' && Number.isFinite(v)) safeStats[k] = v;
+  }
+
   return {
     mode: Object.prototype.hasOwnProperty.call(GAME_MODES, rep.mode) ? rep.mode : 'split',
     difficulty: Object.prototype.hasOwnProperty.call(DIFFICULTIES, rep.difficulty) ? rep.difficulty : 'normal',
+    dispatcherId: typeof getDispatcherConfig === 'function' ? getDispatcherConfig(rep.dispatcherId).id : undefined,
+    dayIndex: (Number.isFinite(Number(rep.dayIndex)) && Math.floor(Number(rep.dayIndex)) >= 1) ? Math.floor(Number(rep.dayIndex)) : 1,
+    shiftDay: (Number.isFinite(Number(rep.shiftDay)) && Math.floor(Number(rep.shiftDay)) >= 1)
+      ? Math.floor(Number(rep.shiftDay))
+      : ((Number.isFinite(Number(rep.dayIndex)) && Math.floor(Number(rep.dayIndex)) >= 1) ? Math.floor(Number(rep.dayIndex)) : 1),
+    serviceDay: (Number.isFinite(Number(rep.serviceDay)) && Math.floor(Number(rep.serviceDay)) >= 1)
+      ? Math.floor(Number(rep.serviceDay))
+      : ((Number.isFinite(Number(rep.dayIndex)) && Math.floor(Number(rep.dayIndex)) >= 1) ? Math.floor(Number(rep.dayIndex)) : 1),
+    startWeekday: (typeof rep.startWeekday === 'string' && rep.startWeekday.length > 0) ? rep.startWeekday : null,
+    weekday: (typeof rep.weekday === 'string' && rep.weekday.length > 0) ? rep.weekday : null,
+    dayKind: (typeof rep.dayKind === 'string' && rep.dayKind.length > 0) ? rep.dayKind : 'normal',
+    totalDays: (Number.isFinite(Number(rep.totalDays)) && Math.floor(Number(rep.totalDays)) >= 1) ? Math.floor(Number(rep.totalDays)) : 1,
+    displayTrainNo: (typeof rep.displayTrainNo === 'string' && rep.displayTrainNo.length > 0) ? rep.displayTrainNo : null,
+    schemaVersion: (Number.isFinite(Number(parsed && parsed.schemaVersion)) && Math.floor(Number(parsed.schemaVersion)) >= 1)
+      ? Math.floor(Number(parsed.schemaVersion))
+      : ((Number.isFinite(Number(parsed && parsed.formatVersion)) && Math.floor(Number(parsed.formatVersion)) >= 1) ? Math.floor(Number(parsed.formatVersion)) : 1),
+    endReason: typeof rep.endReason === 'string' ? rep.endReason : null,
     freightEnabled: rep.freightEnabled !== undefined ? !!rep.freightEnabled : (validFrames.some(f => Number.isFinite(f.freightDelay) && f.freightDelay > 0)),
     isCursedEx: !!rep.isCursedEx,
     cumDelay: Number(rep.cumDelay) || 0,
@@ -3524,7 +4068,7 @@ async function parseReplayBytes(arrayBuffer) {
     scheduledEndMin: (rep.scheduledEndMin !== undefined && Number.isFinite(Number(rep.scheduledEndMin)))
       ? Number(rep.scheduledEndMin)
       : undefined,
-    stats: (rep.stats && typeof rep.stats === 'object' && !Array.isArray(rep.stats)) ? rep.stats : {},
+    stats: safeStats,
     frames: validFrames,
     events: safeEvents,
     radioHistory: safeRadio,
@@ -3536,7 +4080,8 @@ function buildReplayExportFilename(isGzip) {
   const now = new Date();
   const p2 = (n) => String(n).padStart(2, '0');
   const stamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}_${p2(now.getHours())}${p2(now.getMinutes())}`;
-  return `kosei_replay_${stamp}.${isGzip ? 'json.gz' : 'json'}`;
+  const replayPrefix = _UI_META.replayFilePrefix || 'dia_replay_';
+  return `${replayPrefix}${stamp}.${isGzip ? 'json.gz' : 'json'}`;
 }
 
 function exportReplayFile() {

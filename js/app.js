@@ -19,7 +19,9 @@ let selectedSpeedNotch = 1;
 let phaseTransitionSeq = 0;
 
 function setSpeedNotch(notchIdx, silent = false) {
-  const clamped = Math.max(0, Math.min(SPEED_NOTCHES.length - 1, Math.round(notchIdx)));
+  const num = Number(notchIdx);
+  if (!Number.isFinite(num)) return;
+  const clamped = Math.max(0, Math.min(SPEED_NOTCHES.length - 1, Math.round(num)));
   const changed = clamped !== selectedSpeedNotch;
   selectedSpeedNotch = clamped;
   const cfg = SPEED_NOTCHES[clamped];
@@ -63,6 +65,7 @@ function startGame() {
   if (typeof lastCompletedReplay !== 'undefined') lastCompletedReplay = null;
   if (typeof closeAllModals === 'function') closeAllModals();
   dismissDecisionModal();
+  if (typeof resetLiveZoom === 'function') resetLiveZoom(false);
   currentViewBox = [...BOARD_CONFIG.defaultViewBox];
   targetViewBox = [...BOARD_CONFIG.defaultViewBox];
   setSvgViewBox(BOARD_CONFIG.defaultViewBox);
@@ -88,7 +91,10 @@ function startGame() {
   const intervalSubEl = document.getElementById('start-interval-sub');
   const beginLoop = () => {
     if (mySeq !== phaseTransitionSeq || !game || !game.running) return;
-    if (intervalEl) intervalEl.classList.remove('show');
+    if (intervalEl) {
+      intervalEl.classList.remove('show');
+      intervalEl.setAttribute('aria-hidden', 'true');
+    }
     pushRadio(`${firstPhase.radioStart || '勤務開始'} [${mode.label}・${diff.label}]`, 'ok');
     if (typeof recordReplayEvent === 'function') recordReplayEvent('phase', `${firstPhase.name} 監視開始`, 'ok');
     if (typeof isAnyUtilityModalOpen === 'function' && isAnyUtilityModalOpen()) {
@@ -103,6 +109,7 @@ function startGame() {
   if (intervalEl) {
     if (intervalSubEl) intervalSubEl.textContent = `${mode.label}／${diff.label}`;
     intervalEl.classList.add('show');
+    intervalEl.setAttribute('aria-hidden', 'false');
     playSe('milestone', 'start');
     setTimeout(beginLoop, 2500);
   } else {
@@ -159,7 +166,7 @@ function gameLoop(ts) {
     gameLoopRafId = null;
     return;
   }
-  const rawDt = Math.min(0.1, (ts - lastFrameTs) / 1000);
+  const rawDt = Math.max(0, Math.min(0.1, (ts - lastFrameTs) / 1000));
   lastFrameTs = ts;
 
   const blinkChanged = (typeof advanceHoldBubbleBlink === 'function')
@@ -174,18 +181,31 @@ function gameLoop(ts) {
 
     // 6x / 8x 高倍速時でも待避判定区間を見逃さないよう 0.08 分単位でサブステップ実行する
     let rem = dtMin;
+    const prevPendingDecision = pendingDecision;
     while (rem > 1e-6 && !game.paused && !game.userPaused && game.running) {
-      const stepDt = Math.min(0.08, rem);
+      const cap = !phase.isFinalPhase ? Math.max(0, phase.endMin - game.simMin) : 0.08;
+      if (!phase.isFinalPhase && cap <= 1e-6) break;
+      const stepDt = Math.min(0.08, rem, cap);
       updateSim(stepDt);
       rem -= stepDt;
+      if (!phase.isFinalPhase && game.simMin >= phase.endMin) break;
     }
     syncEnvironmentTimeState(game.simMin);
     if (typeof syncGameBgmForTime === 'function') syncGameBgmForTime(game.difficulty, game.simMin);
     renderHud();
-    renderBoard();
+    if (!(pendingDecision && pendingDecision !== prevPendingDecision)) {
+      renderBoard();
+    }
 
     if (!pendingDecision) {
-      if (!phase.isFinalPhase) {
+      // 追加準備工事（ゲーム終了判定）: シナリオ側の終了方針を参照（現行は貨物以外完了で終了）
+      if (typeof evaluateGameEndCondition === 'function') {
+        const endCheck = evaluateGameEndCondition(phase, game);
+        if (endCheck && endCheck.shouldEnd) {
+          if (phase.isFinalPhase && endCheck.reason) game.endReason = endCheck.reason;
+          advancePhase();
+        }
+      } else if (!phase.isFinalPhase) {
         if (game.simMin >= phase.endMin) {
           advancePhase();
         }
@@ -225,8 +245,28 @@ window.addEventListener('DOMContentLoaded', () => {
   if (aboutVerEl && typeof APP_VERSION !== 'undefined') aboutVerEl.textContent = APP_VERSION;
   if (typeof syncFreightToggleUi === 'function') syncFreightToggleUi();
   if (typeof initStartReplayDropZone === 'function') initStartReplayDropZone();
+  if (typeof ensureLiveBoardZoomHooks === 'function') ensureLiveBoardZoomHooks();
   if (typeof updateHeaderModeBadge === 'function') updateHeaderModeBadge();
+  const sc = typeof getActiveScenario === 'function' ? getActiveScenario() : null;
+  const scMeta = (sc && sc.meta) || {};
+  const scAssets = (sc && sc.assets) || {};
+  if (scMeta.pocketTabCols && document.documentElement) {
+    document.documentElement.style.setProperty('--tt-tab-cols', String(scMeta.pocketTabCols));
+  }
+  const dayStartMin = (scMeta.timeWindow && typeof scMeta.timeWindow.dayStartMin === 'number')
+    ? scMeta.timeWindow.dayStartMin
+    : (12 * 60);
+  if (typeof applyDispatcherProfileToUi === 'function') {
+    applyDispatcherProfileToUi();
+  } else if (scAssets.CHARACTER_PROFILE) {
+    const prof = scAssets.CHARACTER_PROFILE;
+    const startImg = document.querySelector('#modal-start .start-chara-img');
+    if (startImg && prof.portraitSrc) {
+      startImg.src = prof.portraitSrc;
+      if (prof.portraitAlt) startImg.alt = prof.portraitAlt;
+    }
+  }
   if (typeof renderSkyWindow === 'function') renderSkyWindow('day', selectedDifficulty);
-  syncEnvironmentTimeState(12 * 60);
+  syncEnvironmentTimeState(dayStartMin);
   if (typeof initBgmSystem === 'function') initBgmSystem();
 });

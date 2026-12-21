@@ -10,12 +10,9 @@ let seNoiseBuffer = null;
 const seLastPlayedAt = Object.create(null);
 let seSuppressLowUntil = 0;
 
-const BGM_TRACK_IDS = {
-  title: 'imp_neon_grid_protocol_96',
-  gameDay: 'imp_imp_arrival_at_terminal_one_130_full',
-  gameNormal: 'imp_neon_grid_protocol_116',
-  gameCursed: 'three_b_six',
-};
+
+const _SC_BGM = (typeof getActiveScenario === 'function' ? getActiveScenario().bgm : null) || {};
+const BGM_TRACK_IDS = _SC_BGM.trackIds || {};
 
 let bgmVolume = 0.5;
 let bgmMuted = false;
@@ -26,6 +23,8 @@ let lastNonZeroSeVolume = 1.0;
 let bgmDuckFactor = 1.0; // 一時的なダッキング倍率（「全体を見る」選択時は 0.5）
 let activeBgmPlayer = null;
 let activeBgmKey = null;
+let pendingBgmKey = null;
+const fadingBgmPlayers = new Set();
 let desiredBgmRole = 'title'; // 'title' | 'game' | 'none'
 let desiredBgmDiff = 'normal';
 let desiredBgmSimMin = 12 * 60;
@@ -158,7 +157,11 @@ function sePlayTone(ctx, dest, opts) {
 
   osc.start(t0);
   osc.stop(t0 + dur + 0.02);
-  osc.onended = () => seDisconnectNodes(nodes);
+  osc.onended = () => {
+    seDisconnectNodes(nodes);
+    if (typeof opts.onEnded === 'function') opts.onEnded();
+  };
+  return osc;
 }
 
 function sePlayTineBell(ctx, dest, t0, freq, dur, gainVal, opts = {}) {
@@ -169,6 +172,7 @@ function sePlayTineBell(ctx, dest, t0, freq, dur, gainVal, opts = {}) {
 
   sePlayTone(ctx, lpf, {
     t: t0, wave: 'sine', freqStart: freq, dur, attack: 0.002, gain: gainVal,
+    onEnded: () => seDisconnectNodes([lpf]),
   });
   sePlayTone(ctx, lpf, {
     t: t0,
@@ -193,9 +197,6 @@ function sePlayTineBell(ctx, dest, t0, freq, dur, gainVal, opts = {}) {
       t: t0, filterType: 'highpass', freqStart: 4800, q: 0.8, dur: 0.007, attack: 0.001, gain: gainVal * 0.22,
     });
   }
-
-  const delaySec = Math.max(0, t0 - ctx.currentTime);
-  setTimeout(() => seDisconnectNodes([lpf]), Math.ceil((delaySec + dur + 0.15) * 1000));
 }
 
 function getCurrentSeSimSpeed() {
@@ -256,7 +257,9 @@ function playSe(category, sub = 'default', opts = {}) {
     if (seMuted || seVolume <= 0.0001) return;
     const ctx = ensureAudioContext();
     if (!ctx || !seMasterGain) return;
-    if (ctx.state === 'suspended') ctx.resume();
+    if (ctx.state === 'suspended') {
+      try { ctx.resume().catch(() => {}); } catch (e) {}
+    }
 
     // 第2引数がオブジェクトだった場合は opts 扱いとする
     if (sub && typeof sub === 'object') {
@@ -265,6 +268,9 @@ function playSe(category, sub = 'default', opts = {}) {
     }
     const subKey = sub || 'default';
     const fullKey = `${category}:${subKey}`;
+    // 一時停止中（suspended等）は非操作系SEをスケジュールせず破棄し復帰時のバーストを防ぐ
+    const isInteractiveSe = (category === 'ui' || fullKey === 'decision:yes' || fullKey === 'decision:no');
+    if (ctx.state !== 'running' && !isInteractiveSe) return;
     const priority = SE_CATEGORY_PRIORITY[fullKey] ?? SE_CATEGORY_PRIORITY[category] ?? 2;
     const now = ctx.currentTime;
 
@@ -426,7 +432,10 @@ function beep(freq = 660, dur = 0.08, type = 'sine', vol = 0.05, delay = 0) {
     if (seMuted || seVolume <= 0.0001 || vol <= 0.0001) return;
     const ctx = ensureAudioContext();
     if (!ctx || !seMasterGain) return;
-    if (ctx.state === 'suspended') ctx.resume();
+    if (ctx.state === 'suspended') {
+      try { ctx.resume().catch(() => {}); } catch (e) {}
+    }
+    if (ctx.state !== 'running') return;
     syncSeMasterGain();
     const now = ctx.currentTime + delay;
     const osc = ctx.createOscillator();
@@ -451,10 +460,13 @@ function loadSavedAudioSettings() {
     return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fallback;
   };
   try {
-    const key = typeof AUDIO_SETTINGS_STORAGE_KEY !== 'undefined' ? AUDIO_SETTINGS_STORAGE_KEY : 'kosei_audio_v1';
+    const key = typeof AUDIO_SETTINGS_STORAGE_KEY !== 'undefined' ? AUDIO_SETTINGS_STORAGE_KEY : 'audio_v1';
     const rawNew = localStorage.getItem(key);
     if (rawNew) {
-      const parsed = JSON.parse(rawNew);
+      // 追加準備工事（保存データの版管理）: schemaVersion 欠損の旧設定も版1として安全に読込
+      const parsed = typeof parseVersionedStoragePayload === 'function'
+        ? parseVersionedStoragePayload(rawNew, null).data
+        : JSON.parse(rawNew);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return {
           bgmVolume: clampPct(parsed.bgmVolume, 50),
@@ -467,7 +479,7 @@ function loadSavedAudioSettings() {
   } catch (e) {}
   // 旧BGM単体設定（kosei_bgm_vol_v1）からの引き継ぎ
   try {
-    const legacyKey = typeof BGM_VOLUME_STORAGE_KEY !== 'undefined' ? BGM_VOLUME_STORAGE_KEY : 'kosei_bgm_vol_v1';
+    const legacyKey = typeof BGM_VOLUME_STORAGE_KEY !== 'undefined' ? BGM_VOLUME_STORAGE_KEY : 'bgm_vol_v1';
     const rawOld = localStorage.getItem(legacyKey);
     if (rawOld !== null && rawOld !== '') {
       const parsedOld = Math.round(Number(rawOld));
@@ -485,8 +497,9 @@ function loadSavedAudioSettings() {
 
 function saveAudioSettings() {
   try {
-    const key = typeof AUDIO_SETTINGS_STORAGE_KEY !== 'undefined' ? AUDIO_SETTINGS_STORAGE_KEY : 'kosei_audio_v1';
+    const key = typeof AUDIO_SETTINGS_STORAGE_KEY !== 'undefined' ? AUDIO_SETTINGS_STORAGE_KEY : 'audio_v1';
     const payload = {
+      schemaVersion: typeof getStorageSchemaVersion === 'function' ? getStorageSchemaVersion('settings') : 1,
       bgmVolume: Math.max(0, Math.min(100, Math.round(bgmVolume * 100))),
       bgmMuted: !!bgmMuted,
       seVolume: Math.max(0, Math.min(100, Math.round(seVolume * 100))),
@@ -504,7 +517,8 @@ function resolveBgmTrackKey(role, diffId = 'normal', simMin = null) {
     const resolvedSimMin = (simMin !== null && simMin !== undefined)
       ? simMin
       : ((typeof game !== 'undefined' && game && game.simMin !== undefined) ? game.simMin : desiredBgmSimMin);
-    return resolvedSimMin >= 20 * 60 ? BGM_TRACK_IDS.gameNormal : BGM_TRACK_IDS.gameDay;
+    const nightMin = (_SC_BGM && typeof _SC_BGM.nightSwitchMin === 'number') ? _SC_BGM.nightSwitchMin : (20 * 60);
+    return resolvedSimMin >= nightMin ? BGM_TRACK_IDS.gameNormal : BGM_TRACK_IDS.gameDay;
   }
   return null;
 }
@@ -559,7 +573,9 @@ function positionAudioPopover() {
   const r = btn.getBoundingClientRect();
   const top = Math.max(8, Math.round(r.bottom + 6));
   pop.style.top = `${top}px`;
-  const right = Math.max(8, Math.round(window.innerWidth - r.right));
+  const popW = pop.offsetWidth || Math.min(304, window.innerWidth - 16);
+  const maxRight = Math.max(8, window.innerWidth - popW - 8);
+  const right = Math.max(8, Math.min(maxRight, Math.round(window.innerWidth - r.right)));
   pop.style.right = `${right}px`;
 }
 
@@ -622,22 +638,21 @@ function attachBgmUnlockHooks() {
   const onUserGesture = () => {
     const ctx = ensureAudioContext();
     if (!ctx) return;
+    const tryStart = () => {
+      if (desiredBgmRole === 'none' || bgmMuted || bgmVolume <= 0.0001 || document.hidden) return;
+      const targetKey = resolveBgmTrackKey(desiredBgmRole, desiredBgmDiff, desiredBgmSimMin);
+      if (!targetKey || (pendingBgmKey && pendingBgmKey === targetKey)) return;
+      if (activeBgmPlayer && activeBgmKey === targetKey && activeBgmPlayer.isPlaying && !activeBgmPlayer.isFadingOut) return;
+      ensureDesiredBgmPlaying({ fadeInSec: 0.35 });
+    };
     if (ctx.state === 'suspended') {
       try {
         ctx.resume().then(() => {
-          setTimeout(() => {
-            if (desiredBgmRole !== 'none') {
-              ensureDesiredBgmPlaying({ fadeInSec: 0.35 });
-            }
-          }, 0);
+          setTimeout(tryStart, 0);
         }).catch(() => {});
       } catch (e) {}
     } else if (ctx.state === 'running') {
-      setTimeout(() => {
-        if (desiredBgmRole !== 'none') {
-          ensureDesiredBgmPlaying({ fadeInSec: 0.35 });
-        }
-      }, 0);
+      setTimeout(tryStart, 0);
     }
   };
 
@@ -661,7 +676,33 @@ function attachBgmUnlockHooks() {
   document.addEventListener('touchstart', gestureWrapper, { capture: true, passive: true });
 }
 
+function fadeOutTrackedBgmPlayer(player, fadeSec, disposeGraph = true) {
+  if (!player) return;
+  fadingBgmPlayers.add(player);
+  player._onFadeOutDone = () => {
+    fadingBgmPlayers.delete(player);
+  };
+  player.fadeOutAndStop(fadeSec, disposeGraph);
+}
+
+function stopAllFadingBgmPlayers(fadeSec = 0.04) {
+  for (const fp of Array.from(fadingBgmPlayers)) {
+    fp._onFadeOutDone = () => {
+      fadingBgmPlayers.delete(fp);
+    };
+    fp.fadeOutAndStop(fadeSec, true);
+  }
+}
+
 async function startBgmTrackByKey(targetKey, { fadeInSec = 0.35 } = {}, seq = bgmTransitionSeq) {
+  if (bgmMuted || bgmVolume <= 0.0001) {
+    pendingBgmKey = null;
+    return false;
+  }
+  if (typeof document !== 'undefined' && document.hidden) {
+    pendingBgmKey = null;
+    return false;
+  }
   const tracks = window.GAME_BGM_TRACKS || {};
   const track = tracks[targetKey];
   const engine = window.GameBgmEngine;
@@ -670,6 +711,7 @@ async function startBgmTrackByKey(targetKey, { fadeInSec = 0.35 } = {}, seq = bg
   const ctx = ensureAudioContext();
   if (!ctx) return false;
 
+  pendingBgmKey = targetKey;
   if (ctx.state !== 'running') {
     attachBgmUnlockHooks();
     try {
@@ -678,11 +720,15 @@ async function startBgmTrackByKey(targetKey, { fadeInSec = 0.35 } = {}, seq = bg
         new Promise(resolve => setTimeout(resolve, 60)),
       ]);
     } catch (e) {}
-    if (seq !== bgmTransitionSeq || ctx.state !== 'running') {
+    if (seq !== bgmTransitionSeq || ctx.state !== 'running' || bgmMuted || bgmVolume <= 0.0001 || (typeof document !== 'undefined' && document.hidden)) {
+      if (seq === bgmTransitionSeq) pendingBgmKey = null;
       return false;
     }
   }
-  if (seq !== bgmTransitionSeq) return false;
+  if (seq !== bgmTransitionSeq || bgmMuted || bgmVolume <= 0.0001) {
+    if (seq === bgmTransitionSeq) pendingBgmKey = null;
+    return false;
+  }
 
   const player = new engine.GameBgmPlayer({
     ctx,
@@ -695,15 +741,18 @@ async function startBgmTrackByKey(targetKey, { fadeInSec = 0.35 } = {}, seq = bg
   try {
     await player.play(track, { fadeInSec });
   } catch (e) {
+    try { player.dispose(); } catch (_) {}
     if (activeBgmPlayer === player) {
       activeBgmPlayer = null;
       activeBgmKey = null;
     }
+    if (seq === bgmTransitionSeq) pendingBgmKey = null;
     return false;
   }
 
+  if (seq === bgmTransitionSeq) pendingBgmKey = null;
   if (seq !== bgmTransitionSeq) {
-    player.fadeOutAndStop(0.25, true);
+    fadeOutTrackedBgmPlayer(player, 0.2, true);
     return false;
   }
   return true;
@@ -711,17 +760,24 @@ async function startBgmTrackByKey(targetKey, { fadeInSec = 0.35 } = {}, seq = bg
 
 async function transitionToBgmTrack(targetKey, { fadeOutSec = 0.45, fadeInSec = 0.35 } = {}) {
   const seq = ++bgmTransitionSeq;
+  if (fadingBgmPlayers.size > 0) {
+    stopAllFadingBgmPlayers(0.08);
+  }
   if (activeBgmPlayer) {
     const prev = activeBgmPlayer;
-    const wasAudible = !!(prev.graph && prev.ctx && (prev.isPlaying || prev.paused));
+    const wasAudible = !!(!prev.paused && prev.isPlaying && getEffectiveBgmVolume() > 0.0001 && prev.graph && prev.ctx);
     activeBgmPlayer = null;
     activeBgmKey = null;
-    prev.fadeOutAndStop(fadeOutSec, true);
+    fadeOutTrackedBgmPlayer(prev, fadeOutSec, true);
     if (wasAudible) {
       const waitMs = Math.ceil((Math.max(0.08, Number(fadeOutSec) || 0.08) + 0.1) * 1000);
       await new Promise(resolve => setTimeout(resolve, waitMs));
       if (seq !== bgmTransitionSeq) return false;
     }
+  }
+  if (bgmMuted || bgmVolume <= 0.0001) {
+    pendingBgmKey = null;
+    return false;
   }
   return startBgmTrackByKey(targetKey, { fadeInSec }, seq);
 }
@@ -729,6 +785,16 @@ async function transitionToBgmTrack(targetKey, { fadeOutSec = 0.45, fadeInSec = 
 function ensureDesiredBgmPlaying({ fadeInSec = 0.35 } = {}) {
   const targetKey = resolveBgmTrackKey(desiredBgmRole, desiredBgmDiff, desiredBgmSimMin);
   if (!targetKey) return Promise.resolve(false);
+  if (bgmMuted || bgmVolume <= 0.0001) {
+    if (activeBgmPlayer) {
+      const prev = activeBgmPlayer;
+      activeBgmPlayer = null;
+      activeBgmKey = null;
+      fadeOutTrackedBgmPlayer(prev, 0.04, true);
+    }
+    stopAllFadingBgmPlayers(0.04);
+    return Promise.resolve(false);
+  }
   if (
     activeBgmPlayer &&
     activeBgmKey === targetKey &&
@@ -755,6 +821,18 @@ function playBgmForState(role, diffId = 'normal', { fadeOutSec = 0.5, fadeInSec 
 
   if (!targetKey) {
     return stopBgmWithFadeOut(fadeOutSec);
+  }
+  if (bgmMuted || bgmVolume <= 0.0001) {
+    bgmTransitionSeq++;
+    pendingBgmKey = null;
+    if (activeBgmPlayer) {
+      const prev = activeBgmPlayer;
+      activeBgmPlayer = null;
+      activeBgmKey = null;
+      fadeOutTrackedBgmPlayer(prev, 0.04, true);
+    }
+    stopAllFadingBgmPlayers(0.04);
+    return Promise.resolve(false);
   }
 
   if (
@@ -787,10 +865,12 @@ function syncGameBgmForTime(diffId, simMin) {
 function stopBgmWithFadeOut(fadeSec = 1.6) {
   desiredBgmRole = 'none';
   bgmTransitionSeq++;
+  pendingBgmKey = null;
   if (activeBgmPlayer) {
-    activeBgmPlayer.fadeOutAndStop(fadeSec, true);
+    const prev = activeBgmPlayer;
     activeBgmPlayer = null;
     activeBgmKey = null;
+    fadeOutTrackedBgmPlayer(prev, fadeSec, true);
   }
   return Promise.resolve(true);
 }
@@ -807,6 +887,10 @@ function setBgmVolumePercent(pct, persist = true) {
 
   if (persist) saveAudioSettings();
 
+  if (bgmMuted || bgmVolume <= 0.0001) {
+    stopAllFadingBgmPlayers(0.04);
+  }
+  let resumedExisting = false;
   if (activeBgmPlayer && !activeBgmPlayer.isFadingOut) {
     const effVol = getEffectiveBgmVolume();
     activeBgmPlayer.setVolume(effVol);
@@ -815,16 +899,15 @@ function setBgmVolumePercent(pct, persist = true) {
         activeBgmPlayer.pause();
       }
     } else if (activeBgmPlayer.paused && typeof activeBgmPlayer.resume === 'function') {
-      activeBgmPlayer.resume();
+      activeBgmPlayer.resume().catch(() => {});
+      resumedExisting = true;
     }
   }
   syncAudioSettingsUi();
 
   // ユーザーが音量バーに触れた時点で未起動なら BGM を即座に開始する
-  if (!bgmMuted && bgmVolume > 0.0001 && desiredBgmRole !== 'none') {
-    if (activeBgmPlayer && activeBgmPlayer.paused && !activeBgmPlayer.isFadingOut && typeof activeBgmPlayer.resume === 'function') {
-      activeBgmPlayer.resume();
-    } else {
+  if (!bgmMuted && bgmVolume > 0.0001 && desiredBgmRole !== 'none' && !resumedExisting) {
+    if (!(activeBgmPlayer && activeBgmPlayer.isPlaying && !activeBgmPlayer.isFadingOut)) {
       ensureDesiredBgmPlaying({ fadeInSec: 0.25 });
     }
   }
@@ -840,6 +923,10 @@ function toggleBgmMute() {
     }
   }
   saveAudioSettings();
+  if (bgmMuted || bgmVolume <= 0.0001) {
+    stopAllFadingBgmPlayers(0.04);
+  }
+  let resumedExisting = false;
   if (activeBgmPlayer && !activeBgmPlayer.isFadingOut) {
     const effVol = getEffectiveBgmVolume();
     activeBgmPlayer.setVolume(effVol);
@@ -848,14 +935,13 @@ function toggleBgmMute() {
         activeBgmPlayer.pause();
       }
     } else if (activeBgmPlayer.paused && typeof activeBgmPlayer.resume === 'function') {
-      activeBgmPlayer.resume();
+      activeBgmPlayer.resume().catch(() => {});
+      resumedExisting = true;
     }
   }
   syncAudioSettingsUi();
-  if (!bgmMuted && bgmVolume > 0.0001 && desiredBgmRole !== 'none') {
-    if (activeBgmPlayer && activeBgmPlayer.paused && !activeBgmPlayer.isFadingOut && typeof activeBgmPlayer.resume === 'function') {
-      activeBgmPlayer.resume();
-    } else {
+  if (!bgmMuted && bgmVolume > 0.0001 && desiredBgmRole !== 'none' && !resumedExisting) {
+    if (!(activeBgmPlayer && activeBgmPlayer.isPlaying && !activeBgmPlayer.isFadingOut)) {
       ensureDesiredBgmPlaying({ fadeInSec: 0.25 });
     }
   }
@@ -918,12 +1004,23 @@ function initBgmSystem() {
         if (typeof lastFrameTs !== 'undefined') lastFrameTs = performance.now();
         if (audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
           try {
-            audioCtx.resume().catch(() => {
+            audioCtx.resume().then(() => {
+              if (!document.hidden && desiredBgmRole !== 'none') {
+                ensureDesiredBgmPlaying({ fadeInSec: 0.25 });
+              }
+            }).catch(() => {
               attachBgmUnlockHooks();
             });
           } catch (e) {
             attachBgmUnlockHooks();
           }
+          setTimeout(() => {
+            if (!document.hidden && audioCtx && audioCtx.state !== 'running') {
+              attachBgmUnlockHooks();
+            }
+          }, 150);
+        } else if (audioCtx && audioCtx.state === 'running' && desiredBgmRole !== 'none') {
+          ensureDesiredBgmPlaying({ fadeInSec: 0.25 });
         }
       }
     });

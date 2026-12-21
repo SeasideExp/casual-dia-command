@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>江西指令 - 運行管理シミュレーター (Ver.1.13)</title>
+  <title>江西指令 - 運行管理シミュレーター (Ver.1.26)</title>
   <meta name="description" content="スマホでポチポチしてても終わる、遅延分数で判定しない鉄道指令ゲーム。" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="江西指令" />
@@ -67,6 +67,9 @@
         <g id="layer-trains"></g>
         <g id="layer-bubbles"></g>
       </svg>
+      <div class="live-zoom-bar" id="live-zoom-bar" aria-label="盤面拡大操作">
+        <button type="button" class="live-zoom-btn" id="live-zoom-btn" onclick="resetLiveZoom()" title="全体表示へ戻す" aria-label="全体表示へ戻す">全体表示</button>
+      </div>
       <div class="replay-zoom-bar" id="replay-zoom-bar" aria-label="リプレイ拡大操作">
         <span class="replay-zoom-hint" id="replay-zoom-hint">拡大したい場所をクリック</span>
         <button type="button" class="replay-zoom-btn" id="replay-zoom-btn" onclick="toggleReplayZoomTool()" title="盤面の任意の箇所を拡大" aria-label="盤面の任意の箇所を拡大">
@@ -205,11 +208,11 @@
 </div>
 
 <!-- START MODAL -->
-<div class="overlay show" id="modal-start">
+<div class="overlay show" id="modal-start" role="dialog" aria-modal="true" aria-label="江西指令 開始画面">
   <div class="modal-card">
     <div class="start-header-wrap">
       <div class="start-top-bar">
-        <span class="start-ver" id="start-version">Ver.1.13</span>
+        <span class="start-ver" id="start-version">Ver.1.23</span>
         <div class="start-chara-frame">
           <img class="start-chara-img" id="start-chara-img" src="assets/chara_a.webp" alt="憂谷さん">
         </div>
@@ -284,12 +287,12 @@
 </div>
 
 <!-- ABOUT THIS GAME MODAL -->
-<div class="overlay" id="modal-about">
+<div class="overlay" id="modal-about" role="dialog" aria-modal="true" aria-label="このゲームについて">
   <div class="modal-card about-card">
     <h3 class="about-title">このゲームについて</h3>
     <div class="about-box">
       <div class="about-kv"><strong>ゲーム名：</strong>江西指令 - 運行管理シミュレーター</div>
-      <div class="about-kv"><strong>バージョン：</strong><span id="about-version">Ver.1.13</span> ／ <strong>最終更新日：</strong>2026-12-20</div>
+      <div class="about-kv"><strong>バージョン：</strong><span id="about-version">Ver.1.23</span> ／ <strong>最終更新日：</strong>2026-12-21</div>
       <div class="about-kv"><strong>権利表記：</strong>Copyright(C)2026 しーさいど ／ <strong>ライセンス：</strong>MIT License</div>
     </div>
     <div class="about-box">
@@ -303,11 +306,11 @@
     </div>
     <div class="about-box about-chara-box">
       <div class="about-chara-thumb">
-        <img src="assets/chara_a.webp" alt="憂谷（うや）さん" />
+        <img id="about-chara-img" src="assets/chara_a.webp" alt="憂谷（うや）さん" />
       </div>
       <div class="about-chara-text">
-        <div class="about-chara-title">キャラクター……作者のオリジナルキャラクター「憂谷（うや）さん」</div>
-        <div class="about-chara-sub">（以前ゲーム動画用に作画したキャラクターです）</div>
+        <div class="about-chara-title" id="about-chara-title">キャラクター……作者のオリジナルキャラクター「憂谷（うや）さん」</div>
+        <div class="about-chara-sub" id="about-chara-sub">（以前ゲーム動画用に作画したキャラクターです）</div>
       </div>
     </div>
     <button type="button" class="btn-primary" style="margin-top:12px;margin-bottom:0;" onclick="closeAboutModal()">閉じる</button>
@@ -315,7 +318,7 @@
 </div>
 
 <!-- PHASE CUT-IN -->
-<div class="overlay" id="modal-cutin">
+<div class="overlay" id="modal-cutin" role="dialog" aria-modal="true" aria-label="時間帯移行">
   <div class="cutin-box">
     <div class="cutin-time" id="cutin-time">17:30</div>
     <div class="cutin-label" id="cutin-label">夕方ラッシュへ移行</div>
@@ -323,11 +326,11 @@
 </div>
 
 <!-- HELP MODAL (指令ガイド専用) -->
-<div class="overlay" id="modal-help">
+<div class="overlay" id="modal-help" role="dialog" aria-modal="true" aria-label="指令ガイド">
   <div class="modal-card help-card">
     <h3 class="help-modal-title">指令ガイド</h3>
     <div id="help-body" class="help-body-scroll"></div>
-    <button class="btn-primary" style="margin-top:12px;margin-bottom:0;" onclick="closeHelp()">閉じる</button>
+    <button type="button" class="btn-primary" style="margin-top:12px;margin-bottom:0;" onclick="closeHelp()">閉じる</button>
   </div>
 </div>
 
@@ -339,7 +342,7 @@
   - 行先無印は「舞原行(本線下り)・洛条行(本線上り)」、始発脚注に「無印は途中発」等は記載しない
   - 欄外詳細（#tt-detail）に選択列車の種別・行先・始発区分（または直通表記）・停車駅を表示する
 -->
-<div class="overlay" id="modal-timetable">
+<div class="overlay" id="modal-timetable" role="dialog" aria-modal="true" aria-label="主要駅ポケット時刻表">
   <div class="modal-card tt-card">
     <div class="tt-header">
       <div>
@@ -373,12 +376,12 @@
     </div>
     <div class="tt-table" id="tt-grid"></div>
     <div class="tt-detail" id="tt-detail">列車をタップすると種別・行先・始発区分・停車駅を表示します</div>
-    <button class="btn-primary" style="margin-top:10px;margin-bottom:0;" onclick="closeTimetableModal()">閉じる</button>
+    <button type="button" class="btn-primary" style="margin-top:10px;margin-bottom:0;" onclick="closeTimetableModal()">閉じる</button>
   </div>
 </div>
 
 <!-- PASSENGER ROUTE MAP MODAL (時刻表から開く旅客案内別窓) -->
-<div class="overlay" id="modal-routemap">
+<div class="overlay" id="modal-routemap" role="dialog" aria-modal="true" aria-label="江西エリア 路線図">
   <div class="modal-card rm-card">
     <div class="tt-header">
       <div>
@@ -397,12 +400,12 @@
       <div class="rm-map-canvas" id="rm-map-canvas"></div>
     </div>
     <div class="rm-note">※この他にも特急列車の運行があります</div>
-    <button class="btn-primary" style="margin-top:10px;margin-bottom:0;" onclick="closeRouteMapModal()">閉じる</button>
+    <button type="button" class="btn-primary" style="margin-top:10px;margin-bottom:0;" onclick="closeRouteMapModal()">閉じる</button>
   </div>
 </div>
 
 <!-- RESULT MODAL -->
-<div class="overlay" id="modal-result">
+<div class="overlay" id="modal-result" role="dialog" aria-modal="true" aria-label="運行結果">
   <div class="modal-card res-modal-card">
     <div class="res-top-grid">
       <div class="res-trophy">
@@ -470,7 +473,7 @@
 </div>
 
 <!-- DAILY REPORT & TROPHY MODAL (業務日報・称号図鑑：固定サイズ枠) -->
-<div class="overlay" id="modal-report">
+<div class="overlay" id="modal-report" role="dialog" aria-modal="true" aria-label="業務日報・称号図鑑">
   <div class="modal-card report-card">
     <div class="help-tabs">
       <button type="button" class="help-tab active" id="rtab-report" onclick="switchReportTab('report')">業務日報</button>
@@ -493,13 +496,28 @@
   </div>
 </div>
 
-<script defer src="js/network.js"></script>
-<script defer src="js/data.js"></script>
+<!-- 1. シナリオローダー -->
+<script defer src="js/scenario-loader.js"></script>
+
+<!-- 2. シナリオデータ（別路線版ではこのブロックを差し替える） -->
+<script defer src="scenarios/kosei/meta.js"></script>
+<script defer src="scenarios/kosei/network.js"></script>
+<script defer src="scenarios/kosei/timetable.js"></script>
+<script defer src="scenarios/kosei/events.js"></script>
+<script defer src="scenarios/kosei/texts.js"></script>
+<script defer src="scenarios/kosei/assets.js"></script>
+<script defer src="scenarios/kosei/bgm.js"></script>
+
+<!-- 3. BGMエンジン＆トラック（トラックはシナリオ bgm.js が参照するIDを登録） -->
 <script defer src="js/bgm/game-bgm-engine.js"></script>
 <script defer src="js/bgm/bgm_96bpm.js"></script>
 <script defer src="js/bgm/bgm_130bpm.js"></script>
 <script defer src="js/bgm/bgm_116bpm_a.js"></script>
 <script defer src="js/bgm/bgm_134bpm.js"></script>
+
+<!-- 4. エンジン本体（現行依存順を維持） -->
+<script defer src="js/network.js"></script>
+<script defer src="js/data.js"></script>
 <script defer src="js/sound.js"></script>
 <script defer src="js/ui.js"></script>
 <script defer src="js/sim.js"></script>

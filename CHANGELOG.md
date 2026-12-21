@@ -8,147 +8,80 @@
 - このファイルには**直近10バージョンだけ**を置く。11個目になったら、一番古いバージョンを `docs/CHANGELOG-archive.md` の先頭へ移す。
 - 通常の作業ではこのファイルの先頭だけ読めばよい。過去の経緯が必要な時だけアーカイブを読む。
 
-## Ver.1.13 (2026-12-20)
-- **OGP設定とサムネイル画像の追加**:
-  - X等への投稿時にサムネイルが表示されるよう、`index.html` の `<head>` に OGP タグ（`og:title` / `og:description` / `og:url` / `og:image` 等）および `twitter:card`（`summary_large_image`）を追加。公開URL・画像URLは絶対URL（`https://seasideexp.github.io/casual-dia-command/`）で指定。
-  - 1200×630 のサムネイル画像（`assets/ogp.png`）を作成・配置（左側にゲーム盤面スクリーンショット＋明朝体タイトル「江西指令」、右側に既存キャラ絵 `assets/chara_a.webp`）。
+## Ver.1.26 (2026-12-21)
+- **カメラ移動時間の微調整**:
+  - `getCameraAnimDurationMs()` の時間帯を、極近距離 `0ms`／近距離 `180〜260ms`（維持）／中距離 `300〜450ms`／遠距離・全体表示↔駅ズーム `500〜700ms` へ調整（`js/renderer.js`）。
 
-## Ver.1.12 (2026-12-20)
-- **迂回特急の行先表示を変更**:
-  - 他線から迂回してくる列車であることを反映し、表示上の行先を上り（洛条方面へ抜ける列車）を「輝田」行、下り（舞原方面へ抜ける列車）を「郭賀」行へ変更。運行経路（`start` / `end`）や時刻は変更なし（`js/data.js`）。
+## Ver.1.25 (2026-12-21)
+- **カメラ移動・背景減光のテンポ調整**:
+  - 移動距離とズーム倍率の変化量に応じた段階的なアニメーション時間（極近距離は即時または150ms以下／近距離180〜260ms／中距離350〜500ms／遠距離・全体表示↔駅ズーム600〜800ms）を導入し、判断が続く場面でのテンポを改善（`js/renderer.js`）。
+  - 連続・連鎖判断で既にほぼ同じ目標座標・倍率へ向かって移動中の場合は、アニメーションを最初からやり直さないよう制御（`js/renderer.js`）。
+  - 背景の減光・復帰フェード時間（`--overview-fade-ms`）をカメラ移動時間に連動させ、近距離移動では待ち時間が目立たないよう調整（`js/renderer.js`, `js/ui.js`, `styles.css`）。
+  - 既存の `targetViewBox` 基準復帰・全体表示ボタン残留防止・連鎖判断時のカメラ保持・手動操作時の即中断・跳ね返りなしの緩急補間は維持。
 
-## Ver.1.11 (2026-12-20)
-- **実測分布に基づく称号・お客様の声・車両運用コメントの調整**:
-  - 称号3つの積算遅延閾値と説明文を実測分布（平和・手軽の最小122分／中央値232分）に合わせて調整（`t_perfect`：150分以下 → 180分以下、`t_iron`：100分未満 → 150分未満、`t_headway`：100分未満 → 150分未満）（`js/data.js`）。
-  - お客様の声の低遅延文3件の積算遅延閾値を調整（`pv01`：`<25` → `<160`、`pv02`：`<35` → `<180`、`pv51`：`<60` → `<220`、文面および低優先度の設定は維持）（`js/data.js`）。
-  - 現場からの報告「車両運用」コメントを、駅コメントと同様に条件を満たした候補からのランダム選出（該当なし時は通常文）へ変更し、栗江折返しコメントの埋没を解消（`js/ui.js`）。
+## Ver.1.24 (2026-12-21)
+- **称号3件の条件・説明文調整**:
+  - `t_headway`（時間の調律師）：実測分布で0件だったため、条件を「間隔調整を2回以上実施しつつ積算遅延300分未満」へ緩和し、説明文を同期（`scenarios/kosei/texts.js`）。
+  - `t_mild_day`（まぁ平穏な一日）：他線遅延・接続待ちを除外した「車両系・路線支障が計2件以下」で判定するよう変更し、説明文を同期（他の称号や結果画面の事象総数集計は不変）（`scenarios/kosei/texts.js`）。
+  - `t_late_night_snack`（深夜3時に『おやつ』は出ない）：終電終着時刻の条件を `26:30` 超えから `26:15` 超えへ緩和し、説明文を同期（`scenarios/kosei/texts.js`）。
+  - 称号ID・称号名・カテゴリ・表示順・優先度・その他のゲームバランスは変更なし。
 
-## Ver.1.10 (2026-12-20)
-- **挙動監査報告に基づく不具合・境界ズレの修正**:
-  - **栗江止まり快速・特急の遅延折返し修正**: 対向スジ発車時刻以降の到着でも `pendingDepartures` 待機中の本来の対向スジを確保できるよう `findScheduledTurnbackServiceSlot()` に `allowPendingDeparture` 引数を追加し、到着時に即時予約して運休誤計上・上り快速の増殖・架空の上り特急出現を解消（`js/sim.js`）。
-  - **栗江引き上げ線入出区の空き確認**: 引き上げ線進入前に `isTurnbackTrackFull()`、出区前に `isTurnbackExitTrackOccupied()` を確認し、容量1の引き上げ線・`u_loc` ホームでの編成重複を防止（`js/sim.js`）。
-  - **リザルト右上カードの終電遅延表示一致化**: `stats.finalTrainDelay` を反映し、保線報告・称号判定と右上カードの終電遅延表示を一致化（`js/ui.js`）。
-  - **非所定待避駅での貨物抑止解除時の瞬間縦ワープ解消**: `releaseHeldFreightTrain()` で `sidingPlan` / `stationTracks` を維持して渡り線経由で本線合流させ、`syncMainlineHaltState()` でも進入済み・停車中の待避設定を保持、`isTrainOnDifferentTrack()` に `freightHaltReleasedStId` を考慮（`js/sim.js`）。
-  - **複々線 `quadReroute` 描画と物理判定の一致化**: `computeTrackYOnRow()` で `approachCrossover` / `exitCrossover` / `quadTrackGroupOverride` を先に評価し、経路変更区間外の縦ワープ・判定乖離を解消（`js/renderer.js`）。
-  - **未定義関数・未使用プロパティ参照の修正**: `isTrainStoppedForDisruption()` を `js/sim.js` に定義し、`getDenseClusterInfo()` の `tr.holdAtStation` を `tr.stationHoldForBlock` へ修正（`js/sim.js`, `js/ui.js`）。
-  - **称号・お客様の声の整合と丸め境界統一**: `pv01` / `pv02` の称号連動を外して遅延条件のみで選出し、`t_iron` / `t_headway` を `Math.round`、`t_late_night_snack` を `Math.floor` 判定へ統一（`js/data.js`）。
-  - **直通回送区間のチャネル混入・盤面キャッシュ・細部修正**: `collectChannelDepartures()` / `doesSlotServeChannel()` / `doesTrainServeChannel()` で区間別種別 `getLegTypeId()` を参照し、`_lastStepViewSimMin` で未丸め時刻比較へ変更、迂回終了通知（`level: 'normal'`）による `lastDisruptionActiveMin` 更新を除外、`index.html` の初期バージョン表記を同期（`js/sim.js`, `js/renderer.js`, `index.html`）。
+## Ver.1.23 (2026-12-21)
+- **パッチ1〜7一括適用（セキュリティ・列車保安・運行制御・カメラ描画・音声・UI・ダイヤ時刻表・将来拡張準備工事の安定化）**:
+  - **Patch 1（セキュリティ＆列車保安）**: gzip 展開ボムのストリーミング上限切断、`parseReplayBytes` 許可フィールド明示構築・座標／色／統計サニタイズ、`resSysGridEl` の HTML エスケープ、接続線待機進入中の支障解除時単線閉塞ガード、右端接続単線連絡線の方向・閉塞整合および単独単線閉塞自動生成、馬洲車庫折返し出区時の `evaluateDepotExit` 安全確認＆`getDepotExitDurMin` 参照（`js/ui.js`, `js/renderer.js`, `js/network.js`, `js/sim.js`）。
+  - **Patch 2（運行制御ロジック正常化）**: `connYieldAuto` の乗換待機誤解除防止、待避対象滞留時の横ワープ防止（`passReleasedStId`）、`sectionOpHoldUntil` 終了時おまかせ判断の状態上書き防止、草南折返し停車中のインシデント除外＆Step 5 確実折返し、手前駅抑止の貨物・非動的待避駅判定改善、`isStationItselfDisrupted` 新設・動的 `trackGroup` 解決、間隔調整の `pocket`/`toDepot` 除外、複々線迂回の急行線故障貨物／回送／迂回特急検知、貨物抑止退避の占有チェック抜け・横ワープ防止、女土中線折返し下り列車の別線分離、中線即時折返し／草南折返しでの遅延計上と残留フラグ整理（`js/sim.js`）。
+  - **Patch 3（カメラ・描画・判断モーダル連動）**: `syncLiveZoomUi` のアニメ目標参照＆完了時同期、連続／連鎖判断時の `preDecisionViewBox` 保存元改善と同期連鎖完了後のカメラ復帰、複々線トラック群優先順位の `sim.js`/`renderer.js` 統一、判断直後・ステップ中 `_lastStepView` キャッシュ整合、`tSig` 減光状態追加、間隔調整／貨物抑止解除モーダルの対象列車ハイライト、`clientToSvgCoords` 行列式ガード・`clampSvgViewBox` 有限検証・連続 `bottomPad`、`activeJunctions` の方向込みキー化、ハザード残骸消去・連絡線ベジェ分割ポリライン共通化・`bubble.blink` 保持（`js/renderer.js`, `js/ui.js`, `js/sim.js`）。
+  - **Patch 4（Web Audio / BGM / SE 安定化）**: `_opSeq` による非同期操作競合・破棄後 `TypeError`・タイマー二重生成防止、重複 `resume()` 除去、`_syncGain`/`fadeOutAndStop` の `cancelAndHoldAtTime` 対応（フォールバック付）、`fadingBgmPlayers` 追跡による2曲重なり防止・即時ミュート、タブ復帰時BGM再開・`pendingBgmKey` 競合抑止、ミュート時のスケジューラ起動スキップ、SE一時停止中破棄・Promise捕捉・LPF切断タイミング修正、時刻下限クランプ＆数値ガード（`js/sound.js`, `js/bgm/game-bgm-engine.js`）。
+  - **Patch 5（UI操作・リプレイUI・CSS・HTML品質）**: 狭幅モバイル音量ポップオーバー左端クランプ、PCワイド画面リプレイの比率配分と無線ログ下限確保、リプレイ自動スクロール `offsetTop` 修正、`updateHeaderModeBadge` のリプレイ貨物有無整合、拡大復帰ボタンのクリック抑止回避、リプレイ `pointercancel` 誤ズーム／マルチタッチ保護、ライトモード種別タグ＆カットイン時刻コントラスト改善、3本指ピンチ再基準化・閾値超過時アニメ中止・`returnToStart` ライブズーム清掃、短高PC・狭幅ヘッダ保護、`.modal-title`/`.modal-sub` 定義、`index.html` の静的版数・`type="button"`・`role="dialog"`・`aria-hidden` 連動（`js/ui.js`, `js/sound.js`, `js/app.js`, `styles.css`, `index.html`）。
+  - **Patch 6（ダイヤ・ポケット時刻表・統計・評価）**: 栗江23:10快速→23:34支線終電接続の `maxGapMin` 拡大（7.0→8.0）、迂回特急の外部接続駅通過表示、栗江回送直通列車の行先表示＆支線営業始発扱い、到着時 `pendingSpecial` 待ちチャネルリセット、区間運転NO時リセット移行・`askedExtraStop` 駅別化・手動接続到着同ステップ保護・出区遅延保持・非車庫始発支障ウヤ理由分離・区間運転ポケット判定・吹き出し残留／即上書き修正・マスター時刻表キャッシュ貨物有無別分離・ポケット時刻表25時台貨物掲載・お客様の声 `pv24` 条件修正・終点駅区間運転除外＆`cursedEx` 重複重大支障防止（`js/data.js`, `js/sim.js`, `js/ui.js`, `scenarios/kosei/timetable.js`, `scenarios/kosei/texts.js`）。
+  - **Patch 7（メインループ・将来拡張準備工事）**: `rawDt` 下限クランプ・非最終フェーズ境界キャップ・新規判断時重複描画スキップ・`setSpeedNotch` 数値ガード、`NETWORK` イベント候補キャッシュ `.slice()` 保護・複数区間フィルタ適用・`clearEventCaches()` 公開、`localDepMin` 保持・`resolveServiceDayForTrain` 二重加算防止・`buildMasterTimetable` / `buildDetourExpressSlotsForSet` 曜日フィルタ接続・貨物外部遅延の `localDepMin` 参照、`isTrainInEndScope` 貨物判定一般化・`registerTrainType` デフォルトマージ＆`dwellMin` ガード・`toFiniteNumberOrNull` による厳密数値変換、`defaultFinalArrMin` 1498 同期・`mashu_depot` `dirOverrides` 追記（`js/app.js`, `js/network.js`, `js/data.js`, `js/sim.js`, `scenarios/kosei/meta.js`, `scenarios/kosei/network.js`）。
 
-## Ver.1.09 (2026-12-20)
-- **貨物抑止まわりのデッドロック・解除誤認・再待機の修正**:
-  - 占有中の待避線・中線から本線へ逃がす進入前ガードを旅客列車（複々線・4線終端・動的番線駅を除く待避予定列車）にも拡大し、河師（`kashi`）等での抑止貨物と所定待避各停の相互待ち（36:00未完走）を解消（`js/sim.js`）。
-  - `isPassengerInPrevBlockForHeldFreight` で、同待避線へ入ろうとしている前閉塞列車と、同駅ホームで停止系状態（`held` / `blocked` / `incident` / `connWait`）の旅客を検知対象から除外し、通常停車で発車が近い旅客（`running` または `dwelling` かつ残り1.2分以下）のみ判定（`js/sim.js`）。
-  - `releaseHeldFreightTrain` で非所定待避の `stationTracks[stId]` を削除し、`askedPassing[stId] = true` と `freightHaltReleasedStId` を記録して、解除直後の所定待避・臨時待避の即再発動を防止（通常の所定待避は維持）（`js/sim.js`）。
+## Ver.1.22 (2026-12-21)
+- **将来の改造・別バージョン編向けの準備工事1〜3（見た目・挙動・バランス変更なし）**:
+  - 列番表示の準備工事：`DISPLAY_TRAIN_NO_CONFIG`（`enabled: false`・画面非表示）と `isDisplayTrainNoEnabled` / `getDisplayTrainNoMeta` / `getDisplayTrainNo` / `assignDisplayTrainNoFromConfig` を追加し、内部ID（`trainNo` / `slotId`）と分離した任意属性（`displayTrainNo` / `displayTrainNoBranch` / `altDisplayTrainNos`）をスロット・列車・折り返し・リプレイ・日報へ用意（未設定時は空文字・画面非表示）（`scenarios/kosei/timetable.js`, `js/data.js`, `js/sim.js`, `js/ui.js`）。
+  - 曜日とダイヤ日の準備工事：`CALENDAR_POLICY`（`enabled: false`・実在日付／祝日なし）と `advanceWeekday` / `getWeekdayLabel` / `resolveDayKind` / `getActiveDayKind` / `resolveServiceDayForTrain` / `isSlotActiveOnDayKind` / `formatSlotIdForServiceContext` を追加し、勤務日（12時切替）とダイヤ日（終電〜始発間切替）を分離。`buildMasterTimetable` / `buildPhaseTimetable` / `buildDetourExpressSlotsForSet` / `getEffectiveEventRate` に任意パラメータ入口を追加し、現行は1日目・通常日・曜日未設定で不変（`scenarios/kosei/events.js`, `js/data.js`, `js/sim.js`, `js/ui.js`）。
+  - 種別と速度の準備工事：`SPEED_PROFILES`（任意ID拡張・将来の性能属性枠 `performance`、物理計算は未実装）と `TRAIN_TYPES.freight.isFreight` を追加し、`getSpeedProfile` / `registerTrainType` / `unregisterTrainType` / `registerSpeedProfile` / `unregisterSpeedProfile` / `getTrainSubGrade` / `getSegmentBaseRunTime` を整備。`getSegmentRunTime` が個別上書き→プロファイル→フォールバックの順で解決し、速度と優先度（`priority`）が分離されるよう整理（`scenarios/kosei/timetable.js`, `js/data.js`, `js/sim.js`）。
+  - 各入口と `docs/PROJECT_MAP.md` に改造者・AI向けの案内コメントを追記。
 
-## Ver.1.08 (2026-12-20)
-- **バランス評価に基づく称号条件・リザルトコメント選出の調整**:
-  - 実質不可能だった4称号の条件と説明文を緩和（`t_perfect`：平和・手軽で積算遅延150分以下／ウヤ0／終電遅れ0、`t_iron`：積算遅延100分未満、`t_mild_day`：支障3件以下、`t_late_night_snack`：26:30超え）（`js/data.js`）。
-  - 現場からの報告「駅」コメントを、条件を満たした候補からランダム選出（非該当時は通常文）へ変更し、他の文面の埋没を解消（`js/ui.js`）。
-  - お客様の声の選出スコア乱数幅を `+14` → `+28` に拡大し、高優先度優位を保ちつつ中位優先度のコメントも選ばれるよう調整（`js/ui.js`）。
+## Ver.1.21 (2026-12-21)
+- **将来の改造・別バージョン編向けの追加準備工事（見た目・挙動・バランス変更なし）**:
+  - 駅・配線・車庫の属性化：`FACILITIES` 定義（複数車庫・夜間滞泊・貨物拠点の入口）、`getFacilitiesByKind` / `getFacilityForStation` / `getStationCapabilities` を追加し、UI側の駅IDハードコード（打切り・接続・接続切断の統計フラグ）を `statHooks` 属性参照へ移行（`scenarios/kosei/network.js`, `js/network.js`, `js/ui.js`）。
+  - 編成と分割併合の入口：`CONSIST_SCHEMA` / `CONSIST_OPERATION_HOOKS` / `createConsistLinkMeta` および列車・車庫プールの `consistId` / `formation` / `parentSlotIds` / `childSlotIds` 保持枠を追加（現行運用では無効・`null`）（`js/data.js`, `js/sim.js`）。
+  - 外部との境界：`externalBoundaries` / `externalPlaceNames` および `getExternalBoundary` / `getExternalPlaceNames` / `isExternalDestinationName` を追加（`scenarios/kosei/meta.js`, `js/data.js`）。
+  - 事象と判断の追加口：`EVENT_REGISTRY_META` / `DECISION_POLICIES`（判断閾値・おまかせ方針・安全ガード分離定義）および `getDecisionPolicyMeta` / `registerScenarioEvent` / `registerScenarioDecisionPolicy` を追加（`scenarios/kosei/events.js`, `js/data.js`）。
+  - 需要の持ち方：`DEMAND_PROFILE`（`enabled: false`）および `getDemandMultiplier` / `getFreightDemandConfig`（既定倍率 `1.0`）を追加（`scenarios/kosei/events.js`, `js/data.js`）。
+  - ゲーム終了判定：`endConditionPolicy`（現行は最終時刻到達＋貨物以外完了）および `getEndConditionPolicy` / `isTrainInEndScope` / `evaluateGameEndCondition` を追加し、`gameLoop` 判定と `endReason` 記録枠へ接続（`scenarios/kosei/meta.js`, `js/data.js`, `js/app.js`, `js/ui.js`）。
+  - 保存データの版管理：`storageSchemaVersions` と `getStorageSchemaVersion` / `parseVersionedStoragePayload` を追加し、業務日報・称号図鑑・音量設定・リプレイで旧データ（版番号欠損）を版1として安全に読み込む互換性を整備（`scenarios/kosei/meta.js`, `js/data.js`, `js/sound.js`, `js/ui.js`）。
+  - 各入口と `docs/PROJECT_MAP.md` に改造者・AI向けの案内コメントを追記。
 
-## Ver.1.07 (2026-12-20)
-- **栗江引き上げ線からの出区経路を属性駆動で修正**:
-  - 栗江（`kurie`）上りの線路定義に引き上げ線出区可否属性（`canExitTurnback`：`u_loc` のみ `true`、`u_main` は `false`）を追加し、`turnback` に `exitCrossover: { up: 'up_mrg_minamikurie_e' }` を定義（`js/network.js`）。
-  - 引き上げ線から上りへ出区する全列車（快速・各停・回送）がまず内側線ホーム（`u_loc`）へ出区し、標準走行線路が外側線の列車（快速・回送等）は南栗江手前の渡り線（`up_mrg_minamikurie_e`）で内側線→外側線へ転線して走行するよう統一（`js/sim.js`, `js/renderer.js`）。
+## Ver.1.20 (2026-12-21)
+- **盤面カメラ自動移動の緩急・対数ズーム補間・中断対応**:
+  - `animateSvgViewBox` を等速／ease-out 固定260msから、跳ね返り・行き過ぎのない `easeInOutCubic` による緩急移動へ変更（判断モーダル注目・全体表示・拡大復帰・リプレイの共通カメラ移動へ適用）（`js/renderer.js`）。
+  - 拡大率（`width`/`height`）を対数的に補間し、中心座標を同じ緩急で補間することで、見た目上のズーム速度が急に変わらないよう改善（`js/renderer.js`）。
+  - 移動時間を中心移動距離と対数ズーム変化量に応じた可変時間（450〜800ms）へ調整し、ほぼ同一位置の場合は即座にスナップするよう対応（`js/renderer.js`）。
+  - アニメーション中にピンチ・ドラッグ・ホイール操作があった時点で即座に自動移動を中止する `cancelSvgViewBoxAnim` を追加し、プレイ中およびリプレイ中の操作で引っ張られずに手動操作へ移行できるよう改善（`js/renderer.js`, `js/ui.js`）。
 
-## Ver.1.06d (2026-12-20)
-- **タイトル表記の明朝体化・サブタイトル削除・開始時オーバーレイ中央揃え修正**:
-  - トップ画面のサブタイトル「洛条〜舞原 総合指令所 運行整理シミュレーション」を削除し、余白を詰めました（`index.html`, `styles.css`）。
-  - トップ画面「江西指令」（`26px` → `32px`）およびゲーム画面左上 `.brand`（サイズ維持）に、開始時オーバーレイと同一の明朝体フォント指定を適用しました（`styles.css`）。
-  - 開始時オーバーレイ（`.start-interval-box`）を縦フレックス中央揃えにし、各行に `padding-left: 0.08em` を付けて `letter-spacing` の末尾余白による中心ずれを解消しました（`styles.css`）。
+## Ver.1.19 (2026-12-21)
+- **将来の指令キャラ選択・24時間勤務・5日キャンペーン向けの準備工事（見た目・挙動・バランス変更なし）**:
+  - シナリオ側に指令キャラ定義一覧（`DISPATCHERS` / `DEFAULT_DISPATCHER_ID`、現在は憂谷さん1名のみ）、勤務担当定義（`SHIFT_ROSTER`）、5日キャンペーン方針・連続イベント構造（`CAMPAIGN_POLICY`、未適用）を追加（`scenarios/kosei/assets.js`, `scenarios/kosei/events.js`）。
+  - エンジン側に担当キャラ解決・文言フォールバック・おまかせ判断方針・判断閾値取得ヘルパー（`getDispatcherConfig` / `getDispatcherPolicy` / `getDispatcherText` / `getConnModalThresholdMin` / `getAutoConnMaxWaitMin`）および絶対時刻から時計時刻・勤務経過分を算出するヘルパー（`getShiftClockAndElapsed`）を追加（`js/data.js`）。
+  - スタート画面・このゲームについて画面・判断モーダルのキャラ画像／名前／紹介文を現在の担当キャラ定義参照へ統一し、画像欠損時のフォールバックを維持（`index.html`, `js/app.js`, `js/ui.js`）。
+  - おまかせ判断閾値（打ち切り12分／接続待ち8分／間隔調整6分／臨時停車35分・不満45・遅延8分／待避・経路変更・区間運転・貨物抑止解除）および接続待ちモーダル切替閾値（4.5分）・自動接続待ち最大時間（8分）を担当キャラ定義から参照化（手動接続待ち上限25分および安全側・自己デッドロック回避ガードは固定維持）（`js/ui.js`, `js/sim.js`）。
+  - ゲーム状態に `dispatcherId` / `shiftRoster` / `dayIndex` / `totalDays` / `shiftStartMin` / `shiftEndMin` / `baseDifficulty` / `dayPlan` / `continuousEvent` / `campaignStats` の器を追加（現行1日勤務は1日目・全1日）（`js/sim.js`）。
+  - マスターダイヤ生成・迂回特急スロット生成へ `dayIndex` / `dayOffsetMin` の入口を追加し、既定値（1日目・オフセット0）では現行ダイヤ・`slotId` と完全一致しつつ、2日目以降の重複しない `slotId` 生成に対応（`js/data.js`, `js/sim.js`）。
+  - リプレイ出力／読込および業務日報ランキング記録へ任意の `dispatcherId` / `dayIndex`（リプレイは `totalDays` も）を追加し、旧データ欠損時は既定キャラ・1日目へ安全フォールバックするよう互換性を維持（`js/data.js`, `js/ui.js`）。
 
-## Ver.1.06c (2026-12-20)
-- **彦江駅東側シーサス（描画のみ）の位置を舞原寄りへ移動**:
-  - `double_scissors_wide` の描画位置を幅（30px）を維持したまま `sx + 52〜82` → `sx + 80〜110`（`+28px`）へ移動し、舞原ホーム手前の分岐位置付近へ配置（`js/renderer.js`）。運行ロジックへの影響なし。
+## Ver.1.18 (2026-12-21)
+- **支線支障時の接続線待機遷移と自己デッドロック解消**:
+  - 接続線待機位置を持つ進路で前方支障がある場合、駅での停車時分（`dwellLeft`）および自動／手動接続待ち（`manualConn`）を支障抑止で凍結させず進行させ、完了・タイムアウト後に接続線待機へ移るよう修正（接続待ち中は「接続待ち」吹き出しを優先し、支障継続をログ出力）（`js/sim.js`）。
+  - 複々線駅・終端4線駅で同一方向・同一線群の後方列車を接続待ちする自己デッドロックを検知し、自動接続待ちの開始抑止および開始済み自動／手動接続待ちの解除（理由ログ付き）を行うよう修正。別線群・別ホームからの通常接続待ちは維持（`js/sim.js`）。
+  - 駅発車後に支障が発生した場合、待機位置手前では抑止停止せず待機位置まで進んで接続線待機へ移り（容量1を予約）、待機位置〜合流点手前では後退させずその位置で接続線待機扱いとして共有単線閉塞を占有しないよう修正。合流点以遠は単線区間内列車として扱う（`js/sim.js`, `js/network.js`）。
+  - 次駅の駅支障（`kind === 'station'`）も接続線待機対象に追加し、単線区間で次駅より先の区間支障に対する手前停止（`legProg >= 0.88`）を行わないよう修正。次駅が支障列車等で受け入れ不能な場合は接続線待機へ移り、通常の行き違い待ちおよび徐行のみの支障は現行維持（`js/sim.js`）。
 
-## Ver.1.06b (2026-12-20)
-- **ポケット時刻表の洛条・舞原での貨物列車表示を通過表示へ変更**:
-  - 「回送・貨物・当駅止まりも表示」ON時、洛条・舞原の貨物列車を始発・終着ではなく通過時刻＋通過印（`(mm)通`）で表示するよう変更（表示のみ・運行ロジックおよび回送／旅客表示は変更なし）（`js/data.js`）。
+## Ver.1.17 (2026-12-20)
+- **プレイ中の盤面拡大・移動と判断モーダル全体表示時の背景薄表示**:
+  - プレイ中にピンチ操作（2本指）およびマウスホイールでの拡大・縮小（操作位置基準）、拡大中のドラッグ移動（盤面外への過大な移動は制限）、および拡大中のみ表示する「全体表示」復帰ボタンを追加（`index.html`, `styles.css`, `js/ui.js`, `js/renderer.js`, `js/app.js`）。
+  - ドラッグやピンチ終了時にクリックが誤発火しないよう抑止ガードを追加し、小移動のタップは従来通り通すよう対応（`js/ui.js`）。
+  - 判断モーダル表示中もカード外の盤面でピンチ拡大・ドラッグ移動が可能になるよう透過設定し、「全体を見る」「拡大へ戻る」ボタンと実際の拡大状態を同期。判断終了時は判断前の倍率・位置へ戻し、判断中に手動操作した場合はその表示を維持するよう修正（`styles.css`, `js/ui.js`）。
+  - 判断モーダルの「全体を見る」表示時、対象外列車の透過率は変更せず、配線・駅名・区切り線・車庫名・対象外の進路表示を連動して薄くし、対象列車・関係進路・対象駅の目印は通常の明るさで残すよう改善（`styles.css`, `js/renderer.js`）。
 
-## Ver.1.06 (2026-12-20)
-- **栗江止まり列車と引き上げ線打ち切り判定を配線に合わせて属性駆動化**:
-  - 栗江下りの線路定義に引き上げ線進入可否属性（`canEnterTurnback`：`d_loc` のみ `true`、`d_main` / `d_freight` は `false`）を追加し、`turnback` に `approachCrossover` / `terminusAutoEnterDirs` / `terminusReturnServices`（`main_d_exp_kurie` → `main_u_deadhead_kurie`、`main_d_rap_kurie` → `main_u_rap_kurie`）を定義（`js/network.js`）。
-  - 定期の栗江止まり快速・特急がいずれも駅手前の渡り線（`down_div_kurie_w`）で外側線→内側線へ転線して入線・引き上げ線へ進入するよう統一。遅延到着や対向スジ未確保時でもフォールバックしてホームで消えないよう修正（`js/sim.js`, `js/renderer.js`）。
-  - `evaluateTurnbackCandidate()` で線路属性 `canEnterTurnback` を確認し、栗江下り外側線を走る列車には打ち切り折返し判定を出さないよう修正（種別名ではなく線路属性で判定）。内側線の各停等の打ち切り・区間運転は維持（`js/sim.js`）。
-
-## Ver.1.05b (2026-12-20)
-- **リザルト画面のスマホ1画面収容とPC下部ボタン切れを修正**:
-  - `.res-modal-card` を縦フレックス構成（`overflow: hidden`）にし、上部サマリー・下部ボタン群を固定表示した上で中央領域のみ必要に応じてスクロールできるよう調整（`styles.css`）。
-  - スマホ版では事象チップを折り返し横並び（`flex-wrap: wrap`）に戻しつつ、上段・事象記録・現場報告／お客様の声・ボタンの余白と文字サイズを圧縮してスクロールなしでボタンまで1画面に収まるように改善（`styles.css`）。
-  - PC版（`min-width: 900px`）は2カラム構成・事象チップの2列格子を維持し、`.res-record-block` と `.res-chat-feed` がそれぞれ独立スクロールして下部ボタンが画面下に切れないように修正（`styles.css`）。
-
-## Ver.1.05 (2026-12-20)
-- **不具合修正・仕様統一（BUG-01〜15）**:
-  - **迂回特急インデックス再構築（BUG-01）**: 迂回特急スロット追加直後に `rebuildTimetableRuntimeIndexes()` を呼び出し、未発車・最終フェーズ終了不能を修正（`js/sim.js`）。
-  - **業務日報読み込み正規化（BUG-02）**: `loadDailyReportData()` で不正レコード・旧2要素キー・非数値 `gapMin` を正規化し、モーダル・`finishGame()` の例外停止を防止（`js/data.js`, `js/ui.js`）。
-  - **外部リプレイ検証・SVGエスケープ（BUG-03）**: `parseReplayBytes()` に50MBサイズ上限とフレーム内 `trains` / `disruptions` の型正規化を追加し、盤面SVGのテキスト・色値をエスケープ／サニタイズ（`js/ui.js`, `js/renderer.js`）。
-  - **完走履歴保持（BUG-04）**: `completedLastTrains` / `completedSlotIds` と `markTrainCompleted()` を追加し、終電完走後の後続快速の実質終電判定反転および栗江上り終電の支線接続完了見失いを修正（`js/sim.js`）。
-  - **女土中線即時折返し・斗々川予約（BUG-05 / BUG-06）**: 即時折返し時に `sidingPlan` を維持して本線への縦ワープと空き誤判定を解消。不通解消時の予約自動解除、不適予約の抑止、統計加算タイミングの昇格時移行を実装（`js/sim.js`, `js/ui.js`）。
-  - **中断クリーンアップ・時刻表混入防止（BUG-07）**: `returnToStart()` で `gameLoopRafId` 停止・`phaseTransitionSeq` 更新・`game` 破棄・判断モーダル／音量ポップオーバー閉鎖を実施し、トップ画面の時刻表で旧迂回特急を参照しないよう修正（`js/ui.js`, `js/data.js`）。
-  - **判断モーダル／おまかせ時のループ `break` 廃止（BUG-08）**: `updateSim()` の列車ループ `break` を廃止し、後続列車のサブステップ欠落による幽霊遅延を解消（`js/sim.js`）。
-  - **終電遅延 `stats.finalTrainDelay` 基準の統一（BUG-09）**: `isLastTrain` / `isEffectivelyLastTrain` 列車の終着遅延と「業務終了時刻 − 所定最終到着時刻」の大きい方に統一し、リザルト右上カード・保線報告・称号判定を一致化（`js/sim.js`, `js/ui.js`）。
-  - **称号 `t_final_conn` の加算条件拡張（BUG-10）**: 既存の始発駅ランダム待機イベントに加え、馬洲・栗江でのプレイヤーの終電接続待ち選択（`pairConn`）も `stats.finalConnWaitCount` に加算（`js/ui.js`）。
-  - **細部修正（BUG-11〜15）**: PC幅称号図鑑の文字サイズセレクタ修正、`clampPct` / `hasOwnProperty` 防御、`peaceful` 短縮名と `freightHaltHeldStId` 参照修正、リプレイへの `isCursedEx` 保存・再生中の `✕` 非表示、フォールバック折返し待機列車の `doesTrainServeChannel` 判定追加および `sePlayTineBell` 切断タイマー修正（`styles.css`, `js/ui.js`, `js/sound.js`, `js/sim.js`）。
-- **描画・シミュレーション負荷軽減（PERF-01〜06）**:
-  - 盤面SVG（在線赤線・列車・吹き出し）を `Map` による要素プール＋`transform` 差分更新へ移行し、毎フレームの `innerHTML` 全破棄を廃止（`js/renderer.js`）。
-  - `buildLiveBoardView()` の1パス化・`simStepPhysPos` 再利用・`computeTrackYOnRow()` の早期スキップ・リプレイ保存間隔緩和（0.35分）と座標丸めを実施（`js/renderer.js`, `js/sim.js`）。
-  - 閉塞ループの距離先判定スキップ・配列非生成化、未スポーン探索のカーソル化、`updateEvents()` のタイマー先判定、BGMミュート時のスケジューラ停止と `visibilitychange` 対応、リプレイ出来事リストの軽量スクロールを実装（`js/sim.js`, `js/app.js`, `js/sound.js`, `js/ui.js`）。
-
-## Ver.1.04 (2026-12-20)
-- **業務日報・称号図鑑のPCサイズ統一とリザルト事象ブロックの整列**:
-  - 業務日報・称号図鑑モーダル（`.report-card`）をPC幅（`min-width: 900px`）でリザルト画面と同じ最大 `1040px`（`94vw`）・高さ感（本文 `min(640px, 68vh)`）へ拡張し、フィルタ・KPI・事象表（3列）・称号一覧の文字サイズをリザルト画面と同程度へ拡大（スマホ幅は現状維持）（`styles.css`）。
-  - リザルト画面の事象チップ（`.res-event-chips`）を2列グリッドの等幅格子整列へ変更し、事象名を左寄せ・回数を右寄せに統一（0回非表示は維持）（`styles.css`）。
-  - 「最も電車が来なかった時間」を「最長無発着」見出し＋本線／津家線の各1行表示に変更し、文中の改行崩れを解消（`js/ui.js`, `styles.css`）。
-
-## Ver.1.03 (2026-12-20)
-- **トップ画面の設定保存・BGM/効果音レイアウトを改善**:
-  - 運行モード（`kosei_mode_v1`）とダイヤ状況（`kosei_diff_v1`）の保存・初回復元を追加。既存の貨物あり／なし・テーマ・BGM/効果音音量と合わせ、次回起動時に前回設定を自動復元（初回未保存時は手軽／普通）（`js/ui.js`, `js/app.js`）。
-  - トップ画面の BGM と効果音を同一段の横並び（2等分）に変更し、ダーク／ライト切替段と高さを `38px` に揃えて縦伸びを解消。スライダーは操作しやすい幅（`min-width: 44px`）・高さ（`24px`）を確保し、400px以下では%数値を省略して崩れを防止（`styles.css`）。
-
-## Ver.1.02 (2026-12-20)
-- **リザルト画面のレイアウトを見直し**:
-  - 称号欄の「新規解放（N/3）：」および「条件を満たしていた称号が他にN個」の説明テキストを廃止し、見出し称号と新規解放称号名のみをすっきり表示（新規なし時は見出し称号のみ）（`js/ui.js`）。
-  - スマホ版のレイアウト・ボタン配置を維持しつつ、PC幅（`min-width: 900px`）では横幅を拡張（最大 `1040px`）し、発生事象と現場報告・お客様の声を左右2カラム化（`index.html`, `styles.css`）。
-  - PC版で本文・チップ・報告・ボタン等の文字サイズを一回り以上拡大し、視認性を改善（`styles.css`）。
-
-## Ver.1.01 (2026-12-20)
-- **効果音APIを5分類へ統合し、優先順位と8倍速連動の間引きを導入**:
-  - `playSe(category, sub, opts)` を **①`ui`（UI操作）／②`decision`（判断・整理）／③`alert`（支障・警告）／④`recovery`（運転再開）／⑤`milestone`（フェーズ移行・リザルト）** の5分類へ整理し、`app.js` / `sim.js` / `ui.js` / `sound.js` の全呼び出しを統一。
-  - `js/data.js` の `ACCIDENT_EVENTS` に残っていた個別周波数・秒数（`soundFreq` / `soundDur`）を廃止し、雨による乗降遅延には高頻度間引き用の属性 `seHighFreq: true` を付与（`js/data.js`, `js/sim.js`）。
-  - 4段階の優先順位（P4 `milestone` ＞ P3 `decision:open`・`alert:major` ＞ P2 `recovery`・`decision:yes/no`・`ui` ＞ P1 `alert:minor`・`alert:start`）と高優先度発音後の抑制窓（0.50〜0.65秒）を導入し、重要な警報や判断呼び出しが軽微支障で濁るのを防止（`js/sound.js`）。
-  - `alert:minor` のクールダウンを倍速連動化（1〜2x: `0.35s` / 4x: `0.60s` / 6〜8x: `1.10s`、高頻度事象は 6〜8x で `1.60s`）し、8倍速プレイ時の軽微支障連発を抑制（`js/sound.js`）。
-
-## Ver.1.00 (2026-12-20)
-- **効果音（WebAudioコード合成）を全5系統へ刷新・SEマスター保護バスを導入**:
-  - 音声ファイルを追加せず、`js/sound.js` にSE専用マスターバス（`seMasterGain` → 保護コンプレッサー `-12dB / 4:1`）、使い回しノイズバッファ、カテゴリ別クールダウン制御、および統一再生関数 `playSe(kind, opts)` を実装（`js/sound.js`）。
-  - 全5系統を以下の方向性へ刷新し、`app.js` / `sim.js` / `ui.js` の全 `beep()` 呼び出しを差し替え（`beep()` 自体は互換維持・SEマスターバス経由化）：
-    - **UI操作・設定切替**（`ui_click` / `ui_soft` / `ui_toggle`）: 音階を排したドライ物理クリック（BPFノイズ＋急降下サイン波）。
-    - **運行判断 呼び出し**（`decision_open`）: 上昇ポップ＋高音 `E6` 指令着信タイン。
-    - **運行判断 決定**（`decision_yes` / `decision_no`）: 無線送出スウィープ＋確認ピン（NO時は下向きスウィープ＋低め控えめ音で対比）。
-    - **トラブル・障害発生**（`disruption` / `disruption_start` / `incident`）: `E5→C5` 下降2音異常チャイム（軽微インシデントは単発短め派生）。
-    - **復旧・区切り・業務終了**（`recovery` / `phase` / `result`）: 完全5度上昇ベルチャイム（`C6→G6` 等）。
-
-## Ver.0.99 (2026-12-20)
-- **音量設定をBGM・効果音に分離し、プレイ画面ヘッダーにポップオーバーを追加**:
-  - 保存キー `kosei_audio_v1`（`bgmVolume` / `bgmMuted` / `seVolume` / `seMuted`）を新設し、既存の `kosei_bgm_vol_v1` からの引き継ぎに対応（`js/data.js`, `js/sound.js`）。
-  - `beep()` に効果音音量・ミュートを反映し、BGMと効果音をそれぞれ独立に音量調整・ミュート切替できるように変更（`js/sound.js`）。
-  - ヘッダーにはスピーカーボタン（`#btn-hdr-audio`）1つだけを追加。タップするとプレイを止めずに小型ポップオーバー（`#audio-popover`）が開き、外側タップ／Escキーで閉じる（`index.html`, `styles.css`, `js/sound.js`）。
-  - トップ画面側にも効果音行を追加して同一設定を即時同期し、ポップオーバーのスライダーはスマホ操作しやすいサイズ（つまみ22px）に調整（`index.html`, `styles.css`）。
-## Ver.0.98 (2026-12-20)
-- **本線→津家線直通列車の接続線待機位置を追加**:
-  - `JUNCTIONS` エントリに属性駆動の `waitBay`（`capacity: 1`, `dir: 'down'`, `waitProg: 0.36`）を新設し、駅名の直接比較なしで接続線待機位置を管理（`js/network.js`）。
-  - 津家線側（次区間／共有単線区間）の支障で進めない時のみ（定時発車前・接続待ち判定中・通常の行き違い待ち・足山より先の支障は除外）、判断モーダルを出さずに自動で接続線待機位置へ移動し、栗江の番線を空ける（満杯時は従来通り栗江待機）。待機中は共有単線閉塞を占有しないため対向列車が栗江へ進入可能。支障解消時は閉塞の空き・対向列車を確認してから足山へ再開（`js/sim.js`）。
-  - 盤面の接続線（`warpPts`）上に待機位置マーカーを描画し、指令ガイド・お客様の声（`pv42c`）・ラジオログを追随（`js/renderer.js`, `js/ui.js`, `js/data.js`）。
-## Ver.0.97 (2026-12-20)
-- **「迂回特急の臨時運行」を追加**:
-  - ガッツリモード限定・難易度「平和な一日」除外で、12:30（初回：普通6%／忙しい12%／魔18%）および13:30・14:30（継続：普通30%／忙しい45%／魔60%）に判定し、最大3セット（13:00〜16:00・上下各2本/時＝計12本）の臨時迂回特急を運行（`js/data.js`, `js/sim.js`）。
-  - 新種別 `detour_express`（`stopMode: 'none'`, `canCarryPassengers: false`, `priority: 18`, `speedProfile: 'rapid'`, 洛条〜舞原ノンストップ47.5分・需要/乗降なし）を追加。影スジは下り `:08/:38`・上り `:11/:41`（既存旅客列車と干渉0件。貨物列車との干渉は既存スジを変更せず報告）（`js/data.js`）。
-  - 初回外れ時は無ログ、開始・継続・終了の各ラジオログ文言を実装（3セット運行時は15:30に必ず終了ログ出力）（`js/sim.js`）。
-  - リザルト（「迂回特急n本」のみ表示）・業務日報・称号2個（`tc_detour_express`「影スジが役立つ時」／`tc_detour_full`「強風の日の客人」）・お客様の声（`pv40b`）・指令ガイドを追随（`js/data.js`, `js/ui.js`）。
-  - ポケット時刻表では未確定の影スジを全表示チェックONでも出さず、確定した日だけ「迂」印＋通過時刻（途中駅 `(mm)通`）で表示（`js/data.js`, `js/ui.js`, `index.html`, `styles.css`）。
-## Ver.0.96 (2026-12-20)
-- **ポケット時刻表に「回送・貨物・当駅止まりも表示」チェックボックスを追加**:
-  - チェックON時は通常除外している回送列車・貨物列車（途中通過分含む）および馬洲以外の当駅止まり列車（栗江止まり特急・南瑞口止まり支線等）もすべて表示（`js/data.js`, `js/ui.js`, `index.html`, `styles.css`）。
-  - 馬洲下りの当駅止まり例外表示を含むチェックOFF時の表示仕様は現行のまま維持し、チェックON/OFFでキャッシュキーを分離して混在を防止（`js/data.js`）。
-  - 回送・貨物は灰色表示＋「回」「貨」印、途中駅では発車時刻ではなく通過時刻（`schedArr`）を `(mm)通` 形式で表示し、ON時のみ凡例にも回送・貨物・通過時刻の説明を表示。詳細欄でも通過／運転停車（着・発）および乗車不可の旨を明記（`index.html`, `styles.css`, `js/ui.js`）。
-Ver.0.95d 以前の履歴は `docs/CHANGELOG-archive.md` を参照。
