@@ -1691,6 +1691,14 @@ function addStationWaitPenalty(stId, tr, amount) {
   ch.extraDissat = Math.min(100, (ch.extraDissat || 0) + amount);
 }
 
+function syncActiveHeadwayForBand(ch, band) {
+  if (!ch || !band || ch.finished) return;
+  const bandHeadway = (ch.bandHeadways && ch.bandHeadways[band.id]) || band.nominalHeadwayMin;
+  if (bandHeadway > (ch.activeHeadway || 0)) {
+    ch.activeHeadway = bandHeadway;
+  }
+}
+
 function getChannelDissatForTrain(tr, stId, typeIdOverride = null) {
   if (!game || !game.stationWaitChannels || !tr || !stId || stId === tr.end) {
     return (game && game.crowds && game.crowds[getCrowdStationId(stId)]) || 0;
@@ -1700,6 +1708,7 @@ function getChannelDissatForTrain(tr, stId, typeIdOverride = null) {
   const info = getBoardingChannelInfo(stId, nextLeg.toSt, tr.dir);
   const ch = game.stationWaitChannels[info.key];
   if (!ch || ch.finished) return 0;
+  syncActiveHeadwayForBand(ch, getActiveTimeBand());
   const elapsed = Math.max(0, game.simMin - ch.lastResetMin);
   return computeWaitDissatisfaction(elapsed, ch.activeHeadway, ch.extraDissat);
 }
@@ -1802,6 +1811,7 @@ function updateStationDissatisfactions() {
         }
       }
     }
+    syncActiveHeadwayForBand(ch, band);
     const elapsed = Math.max(0, game.simMin - ch.lastResetMin);
     recordLongestWaitGapIfNeeded(ch);
     const val = computeWaitDissatisfaction(elapsed, ch.activeHeadway, ch.extraDissat);
@@ -2330,7 +2340,11 @@ function evaluateDepotExit(stId, tpl) {
 
     const oLeg = getCurrentLeg(o);
     // 喉元シーサース分岐の横断干渉を回避（上り進入直前／下り発車直後）
-    if (throat) {
+    // 駅停車中・抑止中・貨物側線等の別線に停まっている列車は分岐を横断していないため除外
+    const oAtSt = isTrainAtStation(o) && o.currentStationId === stId;
+    const oTrackAtSt = oAtSt ? getStationAssignedTrack(o, stId) : null;
+    const oHeldAtSideOrStation = oAtSt || o.freightHaltHeld || o.state === 'held' || oTrackAtSt === 'freight_siding';
+    if (throat && !oHeldAtSideOrStation) {
       const upProg = typeof throat.upApproachProg === 'number' ? throat.upApproachProg : 0.72;
       const downProg = typeof throat.downDepartProg === 'number' ? throat.downDepartProg : 0.25;
       if (dir === 'up' && oLeg && oLeg.toSt === stId && o.legProg >= upProg) {
@@ -3696,6 +3710,7 @@ function isPassengerInPrevBlockForHeldFreight(t) {
       const oLeg = getCurrentLeg(o);
       if (oLeg && oLeg.fromSt === prevLeg.fromSt && oLeg.toSt === prevLeg.toSt) {
         if (isQuad && getEffectiveQuadTrackGroup(o, oLeg) !== 'express') continue;
+        if (o.state === 'held' || o.state === 'blocked' || o.state === 'incident' || o.state === 'connWait' || o.stationHoldForBlock) continue;
         // 同じ待避線・中線へ入ろうとしている列車（前閉塞で停止中の相互待ち含む）は除外
         if (o.sidingPlan && o.sidingPlan[stId] && getStationAssignedTrack(o, stId) === assignedTrack) continue;
         return true;
@@ -4309,6 +4324,11 @@ function findHigherConnReceiverAtStation(feederTrain, stId) {
 function syncConnectionYieldAtStation(feederTrain, stId) {
   const receiver = findHigherConnReceiverAtStation(feederTrain, stId);
   if (!receiver) return null;
+  if (isDynamicTrackStation(stId, feederTrain.dir) &&
+      getStationAssignedTrack(feederTrain, stId) === 'main' &&
+      findApproachingHigherPriorityTrain(feederTrain, stId, 7.5, false)) {
+    return null;
+  }
   feederTrain.sidingPlan[stId] = true;
   feederTrain.decidedSiding[stId] = true;
   feederTrain.passingTargetId = receiver.id;
@@ -4459,10 +4479,12 @@ function findApproachingHigherPriorityTrain(lowerTrain, stId, maxRangeMin = 9.0,
 
   return game.trains.find(o => {
     if (o.finished || o.id === lowerTrain.id || o.dir !== lowerTrain.dir) return false;
-    if (o.state === 'toDepot' || o.state === 'pocket' || o.state === 'incident') return false;
+    if (o.state === 'toDepot' || o.state === 'pocket' || o.state === 'incident' ||
+        o.state === 'connWait' || o.state === 'junctionWait' ||
+        o.stationHoldForBlock || o.freightHaltHeld) return false;
     const oPri = getEffectiveTrainPriority(o, getActiveTypeId(o));
     if (oPri <= lowerPri) return false;
-    if (!allowCoLocated && o.state === 'blocked' && isStationDisrupted(o.currentStationId)) return false;
+    if (o.state === 'blocked' && (!!getBlockingDisruptionForTrain(o) || isStationDisrupted(o.currentStationId))) return false;
 
     // 複々線区間では別線群（電車線の各停等）への待避を行わない
     if (isQuadSt && isFreightTrain(lowerTrain)) {
@@ -6199,19 +6221,27 @@ function updateSim(dtMin) {
           setTrainBubble(t, `待避・${hName}先行`, '#64748b', game.simMin + 3);
         }
       } else if (!isFreightAutoYield && higherBehind && !sameTrackLocked && (hasDelayForTempPassing(t) || hasDelayForTempPassing(higherBehind))) {
-        t.askedPassing[curStId] = true;
-        t.askedConn[curStId] = true;
-        const jKey = `passing:${curStId}:${t.id}:${higherBehind.id}`;
-        if (!game.judgedKeys.has(jKey)) {
-          game.judgedKeys.add(jKey);
-          openPassingDecision(t, higherBehind, curStId);
-          if (pendingDecision || t.sidingPlan[curStId]) continue;
+        const curTrackRole = getStationAssignedTrack(t, curStId);
+        const usableSiding = getUsableSidingTrackEntry(curStId, t.dir, t);
+        const canUseSidingHere = (curTrackRole === 'siding' || curTrackRole === 'freight_siding') ||
+          !!(usableSiding && !isSidingOccupiedByTrain(curStId, t.dir, usableSiding.role, t.id));
+        if (canUseSidingHere) {
+          t.askedPassing[curStId] = true;
+          t.askedConn[curStId] = true;
+          const jKey = `passing:${curStId}:${t.id}:${higherBehind.id}`;
+          if (!game.judgedKeys.has(jKey)) {
+            game.judgedKeys.add(jKey);
+            openPassingDecision(t, higherBehind, curStId);
+            if (pendingDecision || t.sidingPlan[curStId]) continue;
+          }
         }
       }
     }
 
     // 8. 臨時待避・所定待避の実行（優先度上位列車の通過待ち）
+    const onMainAtDynamic = isDynamicTrackStation(curStId, t.dir) && getStationAssignedTrack(t, curStId) === 'main';
     if (atSt && curStId !== t.end && hasStationSiding(curStId, t.dir, t) && t.sidingPlan[curStId] &&
+        (!onMainAtDynamic || t.connYieldAuto) &&
         t.freightHaltReleasedStId !== curStId && t.passReleasedStId !== curStId) {
       const isDelayedScheduledFreight = isFreightTrain(t) && t.freightGrade !== 'S' &&
         !!(t.scheduledSidings && t.scheduledSidings[curStId]) && (t.delay || 0) >= 1.5;
@@ -6222,16 +6252,18 @@ function updateSim(dtMin) {
           const candTarget = simStepTrainsById.get(t.passingTargetId);
           const target = (candTarget && !candTarget.finished && candTarget.state !== 'toDepot' && candTarget.state !== 'pocket') ? candTarget : null;
           const isYieldingToConnHub = !!(t.connYieldAuto && target && target.manualConnHubSt === curStId);
-          const isTargetHardStalled = !!(target && !isYieldingToConnHub && (
+          const isTargetHardStalled = !!(target && (
             target.state === 'incident' ||
-            target.state === 'connWait' ||
-            target.state === 'junctionWait' ||
-            target.stationHoldForBlock ||
-            target.freightHaltHeld ||
-            target.headwayHoldUntil > game.simMin ||
-            !!target.pendingSectionOpReserve ||
-            target.sectionOpHoldUntil > 0 ||
-            (target.state === 'blocked' && !!getBlockingDisruptionForTrain(target))
+            (!isYieldingToConnHub && (
+              target.state === 'connWait' ||
+              target.state === 'junctionWait' ||
+              target.stationHoldForBlock ||
+              target.freightHaltHeld ||
+              target.headwayHoldUntil > game.simMin ||
+              !!target.pendingSectionOpReserve ||
+              target.sectionOpHoldUntil > 0 ||
+              (target.state === 'blocked' && !!getBlockingDisruptionForTrain(target))
+            ))
           ));
           let isTargetBlockedLong = false;
           if (target && !isYieldingToConnHub && !isTargetHardStalled && target.state === 'blocked') {
@@ -6275,10 +6307,12 @@ function updateSim(dtMin) {
         } else {
           const rangeMin = isDelayedScheduledFreight ? 14.0 : 9.0;
           higherBehind = findApproachingHigherPriorityTrain(t, curStId, rangeMin, true);
-          if (higherBehind && isDelayedScheduledFreight) {
+          if (higherBehind) {
             t.passingTargetId = higherBehind.id;
-            const hName = getTrainType(getActiveTypeId(higherBehind)).name;
-            setTrainBubble(t, `待避・${hName}先行`, '#64748b', game.simMin + 3);
+            if (isDelayedScheduledFreight) {
+              const hName = getTrainType(getActiveTypeId(higherBehind)).name;
+              setTrainBubble(t, `待避・${hName}先行`, '#64748b', game.simMin + 3);
+            }
           }
         }
 

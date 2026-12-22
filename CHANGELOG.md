@@ -8,6 +8,19 @@
 - このファイルには**直近10バージョンだけ**を置く。11個目になったら、一番古いバージョンを `docs/CHANGELOG-archive.md` の先頭へ移す。
 - 通常の作業ではこのファイルの先頭だけ読めばよい。過去の経緯が必要な時だけアーカイブを読む。
 
+## Ver.1.33 (2026-12-22)
+- **時間帯バンド切替時の不満度基準間隔（`activeHeadway`）更新漏れを修正**:
+  - `syncActiveHeadwayForBand` を追加し、`updateStationDissatisfactions` および `getChannelDissatForTrain` で、現在時刻の時間帯バンドが持つ基準間隔が現行 `activeHeadway` より大きい場合（間隔が広がる方向のみ）即時反映するよう修正（`js/sim.js`）。
+  - これにより、南瑞口下り22:29:44発（`late` バンド開始16秒前）が定時運行時に `night` の基準間隔31分のまま固定されて23:29頃に93.6%まで上がる不具合および、遅延で22:30以降に発車した方が不満度が下がる逆転現象を解消。
+  - 間隔が狭くなる方向（例：`day`→`evening`）では途中から急上昇させず、従来通り次回列車リセット時に反映する挙動を維持。称号C-08の条件・ダイヤ・難易度・他称号条件は変更なし。
+
+## Ver.1.32 (2026-12-22)
+- **接続・待避・貨物抑止・車庫出区の詰まり最小修正4件**:
+  - `evaluateDepotExit` の `throatGuard` で、駅停車中・`freightHaltHeld`・`state === 'held'`・貨物側線等の別線停車列車を出区干渉対象から除外し、馬洲車庫の下り出区が永久に塞がれるデッドロックを解消（`js/sim.js`）。
+  - 動的番線駅（馬洲等）で旅客列車が臨時待避する際、待避線が空いていて実際に待避線へ入れる場合のみ判断・実行するよう修正し、`connYieldAuto` も本線側で後続優等列車が接近している場合は無条件付与せず、`incident` 中の相手列車では待避解除判定を素通りしないよう調整（`js/sim.js`, `js/ui.js`）。
+  - `findApproachingHigherPriorityTrain` で `connWait` / `junctionWait` / `stationHoldForBlock` / `freightHaltHeld` / 支障による `blocked` を除外し、待避継続中の再検索時にも `passingTargetId` を設定して滞留解除ロジックを通すよう修正（`js/sim.js`）。
+  - `isPassengerInPrevBlockForHeldFreight` の `prevLeg` 判定でも自駅側と同様に `held` / `blocked` / `incident` / `connWait` / `stationHoldForBlock` の停止旅客列車を除外し、手前区間の停止旅客誤認による貨物抑止解除停止を解消（`js/sim.js`）。
+
 ## Ver.1.31 (2026-12-21)
 - **指令ガイドにカメラ移動（画面酔い対策）の説明を追加**:
   - 指令ガイドの「あそびかた」と「運行判断」の間に、カメラ移動設定（通常／控えめ／オフ）および手動操作維持の簡略説明を追加（`scenarios/kosei/texts.js`）。
@@ -52,21 +65,4 @@
   - `t_mild_day`（まぁ平穏な一日）：他線遅延・接続待ちを除外した「車両系・路線支障が計2件以下」で判定するよう変更し、説明文を同期（他の称号や結果画面の事象総数集計は不変）（`scenarios/kosei/texts.js`）。
   - `t_late_night_snack`（深夜3時に『おやつ』は出ない）：終電終着時刻の条件を `26:30` 超えから `26:15` 超えへ緩和し、説明文を同期（`scenarios/kosei/texts.js`）。
   - 称号ID・称号名・カテゴリ・表示順・優先度・その他のゲームバランスは変更なし。
-
-## Ver.1.23 (2026-12-21)
-- **パッチ1〜7一括適用（セキュリティ・列車保安・運行制御・カメラ描画・音声・UI・ダイヤ時刻表・将来拡張準備工事の安定化）**:
-  - **Patch 1（セキュリティ＆列車保安）**: gzip 展開ボムのストリーミング上限切断、`parseReplayBytes` 許可フィールド明示構築・座標／色／統計サニタイズ、`resSysGridEl` の HTML エスケープ、接続線待機進入中の支障解除時単線閉塞ガード、右端接続単線連絡線の方向・閉塞整合および単独単線閉塞自動生成、馬洲車庫折返し出区時の `evaluateDepotExit` 安全確認＆`getDepotExitDurMin` 参照（`js/ui.js`, `js/renderer.js`, `js/network.js`, `js/sim.js`）。
-  - **Patch 2（運行制御ロジック正常化）**: `connYieldAuto` の乗換待機誤解除防止、待避対象滞留時の横ワープ防止（`passReleasedStId`）、`sectionOpHoldUntil` 終了時おまかせ判断の状態上書き防止、草南折返し停車中のインシデント除外＆Step 5 確実折返し、手前駅抑止の貨物・非動的待避駅判定改善、`isStationItselfDisrupted` 新設・動的 `trackGroup` 解決、間隔調整の `pocket`/`toDepot` 除外、複々線迂回の急行線故障貨物／回送／迂回特急検知、貨物抑止退避の占有チェック抜け・横ワープ防止、女土中線折返し下り列車の別線分離、中線即時折返し／草南折返しでの遅延計上と残留フラグ整理（`js/sim.js`）。
-  - **Patch 3（カメラ・描画・判断モーダル連動）**: `syncLiveZoomUi` のアニメ目標参照＆完了時同期、連続／連鎖判断時の `preDecisionViewBox` 保存元改善と同期連鎖完了後のカメラ復帰、複々線トラック群優先順位の `sim.js`/`renderer.js` 統一、判断直後・ステップ中 `_lastStepView` キャッシュ整合、`tSig` 減光状態追加、間隔調整／貨物抑止解除モーダルの対象列車ハイライト、`clientToSvgCoords` 行列式ガード・`clampSvgViewBox` 有限検証・連続 `bottomPad`、`activeJunctions` の方向込みキー化、ハザード残骸消去・連絡線ベジェ分割ポリライン共通化・`bubble.blink` 保持（`js/renderer.js`, `js/ui.js`, `js/sim.js`）。
-  - **Patch 4（Web Audio / BGM / SE 安定化）**: `_opSeq` による非同期操作競合・破棄後 `TypeError`・タイマー二重生成防止、重複 `resume()` 除去、`_syncGain`/`fadeOutAndStop` の `cancelAndHoldAtTime` 対応（フォールバック付）、`fadingBgmPlayers` 追跡による2曲重なり防止・即時ミュート、タブ復帰時BGM再開・`pendingBgmKey` 競合抑止、ミュート時のスケジューラ起動スキップ、SE一時停止中破棄・Promise捕捉・LPF切断タイミング修正、時刻下限クランプ＆数値ガード（`js/sound.js`, `js/bgm/game-bgm-engine.js`）。
-  - **Patch 5（UI操作・リプレイUI・CSS・HTML品質）**: 狭幅モバイル音量ポップオーバー左端クランプ、PCワイド画面リプレイの比率配分と無線ログ下限確保、リプレイ自動スクロール `offsetTop` 修正、`updateHeaderModeBadge` のリプレイ貨物有無整合、拡大復帰ボタンのクリック抑止回避、リプレイ `pointercancel` 誤ズーム／マルチタッチ保護、ライトモード種別タグ＆カットイン時刻コントラスト改善、3本指ピンチ再基準化・閾値超過時アニメ中止・`returnToStart` ライブズーム清掃、短高PC・狭幅ヘッダ保護、`.modal-title`/`.modal-sub` 定義、`index.html` の静的版数・`type="button"`・`role="dialog"`・`aria-hidden` 連動（`js/ui.js`, `js/sound.js`, `js/app.js`, `styles.css`, `index.html`）。
-  - **Patch 6（ダイヤ・ポケット時刻表・統計・評価）**: 栗江23:10快速→23:34支線終電接続の `maxGapMin` 拡大（7.0→8.0）、迂回特急の外部接続駅通過表示、栗江回送直通列車の行先表示＆支線営業始発扱い、到着時 `pendingSpecial` 待ちチャネルリセット、区間運転NO時リセット移行・`askedExtraStop` 駅別化・手動接続到着同ステップ保護・出区遅延保持・非車庫始発支障ウヤ理由分離・区間運転ポケット判定・吹き出し残留／即上書き修正・マスター時刻表キャッシュ貨物有無別分離・ポケット時刻表25時台貨物掲載・お客様の声 `pv24` 条件修正・終点駅区間運転除外＆`cursedEx` 重複重大支障防止（`js/data.js`, `js/sim.js`, `js/ui.js`, `scenarios/kosei/timetable.js`, `scenarios/kosei/texts.js`）。
-  - **Patch 7（メインループ・将来拡張準備工事）**: `rawDt` 下限クランプ・非最終フェーズ境界キャップ・新規判断時重複描画スキップ・`setSpeedNotch` 数値ガード、`NETWORK` イベント候補キャッシュ `.slice()` 保護・複数区間フィルタ適用・`clearEventCaches()` 公開、`localDepMin` 保持・`resolveServiceDayForTrain` 二重加算防止・`buildMasterTimetable` / `buildDetourExpressSlotsForSet` 曜日フィルタ接続・貨物外部遅延の `localDepMin` 参照、`isTrainInEndScope` 貨物判定一般化・`registerTrainType` デフォルトマージ＆`dwellMin` ガード・`toFiniteNumberOrNull` による厳密数値変換、`defaultFinalArrMin` 1498 同期・`mashu_depot` `dirOverrides` 追記（`js/app.js`, `js/network.js`, `js/data.js`, `js/sim.js`, `scenarios/kosei/meta.js`, `scenarios/kosei/network.js`）。
-
-## Ver.1.22 (2026-12-21)
-- **将来の改造・別バージョン編向けの準備工事1〜3（見た目・挙動・バランス変更なし）**:
-  - 列番表示の準備工事：`DISPLAY_TRAIN_NO_CONFIG`（`enabled: false`・画面非表示）と `isDisplayTrainNoEnabled` / `getDisplayTrainNoMeta` / `getDisplayTrainNo` / `assignDisplayTrainNoFromConfig` を追加し、内部ID（`trainNo` / `slotId`）と分離した任意属性（`displayTrainNo` / `displayTrainNoBranch` / `altDisplayTrainNos`）をスロット・列車・折り返し・リプレイ・日報へ用意（未設定時は空文字・画面非表示）（`scenarios/kosei/timetable.js`, `js/data.js`, `js/sim.js`, `js/ui.js`）。
-  - 曜日とダイヤ日の準備工事：`CALENDAR_POLICY`（`enabled: false`・実在日付／祝日なし）と `advanceWeekday` / `getWeekdayLabel` / `resolveDayKind` / `getActiveDayKind` / `resolveServiceDayForTrain` / `isSlotActiveOnDayKind` / `formatSlotIdForServiceContext` を追加し、勤務日（12時切替）とダイヤ日（終電〜始発間切替）を分離。`buildMasterTimetable` / `buildPhaseTimetable` / `buildDetourExpressSlotsForSet` / `getEffectiveEventRate` に任意パラメータ入口を追加し、現行は1日目・通常日・曜日未設定で不変（`scenarios/kosei/events.js`, `js/data.js`, `js/sim.js`, `js/ui.js`）。
-  - 種別と速度の準備工事：`SPEED_PROFILES`（任意ID拡張・将来の性能属性枠 `performance`、物理計算は未実装）と `TRAIN_TYPES.freight.isFreight` を追加し、`getSpeedProfile` / `registerTrainType` / `unregisterTrainType` / `registerSpeedProfile` / `unregisterSpeedProfile` / `getTrainSubGrade` / `getSegmentBaseRunTime` を整備。`getSegmentRunTime` が個別上書き→プロファイル→フォールバックの順で解決し、速度と優先度（`priority`）が分離されるよう整理（`scenarios/kosei/timetable.js`, `js/data.js`, `js/sim.js`）。
-  - 各入口と `docs/PROJECT_MAP.md` に改造者・AI向けの案内コメントを追記。
 

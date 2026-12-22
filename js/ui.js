@@ -1919,6 +1919,27 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
     const lType = getTrainType(getActiveTypeId(train)).name;
     const hType = higher ? getTrainType(getActiveTypeId(higher)).name : '優等';
     if (yes) {
+      if (isDynamicTrackStation(stId, train.dir)) {
+        const curTrack = getStationAssignedTrack(train, stId);
+        const alreadyOnSiding = (curTrack === 'siding' || curTrack === 'freight_siding');
+        if (!alreadyOnSiding) {
+          const usable = getUsableSidingTrackEntry(stId, train.dir, train);
+          if (usable && !isSidingOccupiedByTrain(stId, train.dir, usable.role, train.id)) {
+            train.stationTracks[stId] = usable.role;
+            train.decidedTrack[stId] = true;
+          } else {
+            train.sidingPlan[stId] = false;
+            train.passingTargetId = null;
+            pushRadio(`${autoTag}${stName} 待避線使用中のため${lType}臨時待避を中止`, 'warn');
+            if (!isAuto) playSe('decision', 'no');
+            const decLabel = yes ? (cfg.yesLabel || '実行') : (cfg.noLabel || 'ダイヤ優先');
+            if (typeof recordReplayEvent === 'function') {
+              recordReplayEvent('decision', `${autoTag}${cfg.title || '運行判断'} → ${decLabel}`, 'warn', cfg.focusSt || null);
+            }
+            return;
+          }
+        }
+      }
       train.sidingPlan[stId] = true;
       train.passWaitElapsed = 0;
       train.passingTargetId = higher ? higher.id : null;
