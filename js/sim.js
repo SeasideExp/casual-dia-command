@@ -6208,32 +6208,25 @@ function updateSim(dtMin) {
         getStationAssignedTrack(higherBehind, curStId) === getStationAssignedTrack(t, curStId) &&
         getProximityToStation(higherBehind, curStId) <= curClearFrac;
       const isFreightAutoYield = isFreightTrain(t) && t.freightGrade !== 'S';
-      if (isFreightAutoYield && higherBehind && !sameTrackLocked &&
+      const curTrackRole = getStationAssignedTrack(t, curStId);
+      const alreadyOnSidingHere = (curTrackRole === 'siding' || curTrackRole === 'freight_siding');
+      if (isFreightAutoYield && higherBehind && !sameTrackLocked && alreadyOnSidingHere &&
           ((t.delay || 0) >= 1.5 || (higherBehind.delay || 0) >= 2.0)) {
-        const fEntry = getUsableSidingTrackEntry(curStId, t.dir, t);
-        if (fEntry && !isSidingOccupiedByTrain(curStId, t.dir, fEntry.role, t.id)) {
-          t.askedPassing[curStId] = true;
-          t.sidingPlan[curStId] = true;
-          t.stationTracks[curStId] = fEntry.role;
-          t.decidedTrack[curStId] = true;
-          t.passingTargetId = higherBehind.id;
-          const hName = getTrainType(getActiveTypeId(higherBehind)).name;
-          setTrainBubble(t, `待避・${hName}先行`, '#64748b', game.simMin + 3);
-        }
-      } else if (!isFreightAutoYield && higherBehind && !sameTrackLocked && (hasDelayForTempPassing(t) || hasDelayForTempPassing(higherBehind))) {
-        const curTrackRole = getStationAssignedTrack(t, curStId);
-        const usableSiding = getUsableSidingTrackEntry(curStId, t.dir, t);
-        const canUseSidingHere = (curTrackRole === 'siding' || curTrackRole === 'freight_siding') ||
-          !!(usableSiding && !isSidingOccupiedByTrain(curStId, t.dir, usableSiding.role, t.id));
-        if (canUseSidingHere) {
-          t.askedPassing[curStId] = true;
-          t.askedConn[curStId] = true;
-          const jKey = `passing:${curStId}:${t.id}:${higherBehind.id}`;
-          if (!game.judgedKeys.has(jKey)) {
-            game.judgedKeys.add(jKey);
-            openPassingDecision(t, higherBehind, curStId);
-            if (pendingDecision || t.sidingPlan[curStId]) continue;
-          }
+        t.askedPassing[curStId] = true;
+        t.sidingPlan[curStId] = true;
+        t.decidedTrack[curStId] = true;
+        t.passingTargetId = higherBehind.id;
+        const hName = getTrainType(getActiveTypeId(higherBehind)).name;
+        setTrainBubble(t, `待避・${hName}先行`, '#64748b', game.simMin + 3);
+      } else if (!isFreightAutoYield && higherBehind && !sameTrackLocked && alreadyOnSidingHere &&
+                 (hasDelayForTempPassing(t) || hasDelayForTempPassing(higherBehind))) {
+        t.askedPassing[curStId] = true;
+        t.askedConn[curStId] = true;
+        const jKey = `passing:${curStId}:${t.id}:${higherBehind.id}`;
+        if (!game.judgedKeys.has(jKey)) {
+          game.judgedKeys.add(jKey);
+          openPassingDecision(t, higherBehind, curStId);
+          if (pendingDecision || t.sidingPlan[curStId]) continue;
         }
       }
     }

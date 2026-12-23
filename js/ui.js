@@ -1922,7 +1922,19 @@ function applyDecisionOutcome(cfg, yes, opts = {}) {
       if (isDynamicTrackStation(stId, train.dir)) {
         const curTrack = getStationAssignedTrack(train, stId);
         const alreadyOnSiding = (curTrack === 'siding' || curTrack === 'freight_siding');
+        const alreadyStoppedAtSt = isTrainAtStation(train) && train.currentStationId === stId;
         if (!alreadyOnSiding) {
+          if (alreadyStoppedAtSt) {
+            train.sidingPlan[stId] = false;
+            train.passingTargetId = null;
+            pushRadio(`${autoTag}${stName} 本線停車中のため${lType}臨時待避を中止`, 'warn');
+            if (!isAuto) playSe('decision', 'no');
+            const decLabel = yes ? (cfg.yesLabel || '実行') : (cfg.noLabel || 'ダイヤ優先');
+            if (typeof recordReplayEvent === 'function') {
+              recordReplayEvent('decision', `${autoTag}${cfg.title || '運行判断'} → ${decLabel}`, 'warn', cfg.focusSt || null);
+            }
+            return;
+          }
           const usable = getUsableSidingTrackEntry(stId, train.dir, train);
           if (usable && !isSidingOccupiedByTrain(stId, train.dir, usable.role, train.id)) {
             train.stationTracks[stId] = usable.role;

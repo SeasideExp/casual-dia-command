@@ -2,7 +2,7 @@
 
 const _SC_META = (typeof ACTIVE_SCENARIO !== 'undefined' && ACTIVE_SCENARIO && ACTIVE_SCENARIO.meta) || {};
 const _SC_STORAGE_KEYS = _SC_META.storageKeys || {};
-const APP_VERSION = 'Ver.1.33';
+const APP_VERSION = 'Ver.1.34';
 const THEME_STORAGE_KEY = _SC_STORAGE_KEYS.theme || 'theme_v1';
 const BGM_VOLUME_STORAGE_KEY = _SC_STORAGE_KEYS.bgmVolume || 'bgm_vol_v1';
 const AUDIO_SETTINGS_STORAGE_KEY = _SC_STORAGE_KEYS.audio || 'audio_v1';
